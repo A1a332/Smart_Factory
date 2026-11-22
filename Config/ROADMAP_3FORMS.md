@@ -172,7 +172,7 @@ FGPortableMiner…  :: Equip_PortableMiner…_C  ← BP_ItemDescriptorPortableMi
 | 组件 | 复用? |
 |---|---|
 | `UWirelessTerminalPanelWidget` 面板 UI | ✅ 原样复用（`CreateWidget` + `AddToViewport`） |
-| `UWirelessTerminalChatWidget` AI 对话 | ✅ 原样复用 |
+| `UWirelessTerminalChatWidget` AI 对话 | ❌ 已下架（2026-11-20 用户决定，不再做） |
 | `UWirelessTerminalRCO` 所有 RPC | ✅ 原样复用 |
 | 扫描/配置/里程碑 | ⚠️ 里程碑要新增一个（解锁便携终端） |
 | 装备类 + 描述符 + 配方 | ❌ 新写（三件套） |
@@ -181,7 +181,7 @@ FGPortableMiner…  :: Equip_PortableMiner…_C  ← BP_ItemDescriptorPortableMi
 
 ## 执行顺序
 
-1. ~~**【当前】等编译 → 部署 → 用户实测形态 1**（建筑版 + AI 对话按钮）~~ ✅
+1. ~~**【当前】等编译 → 部署 → 用户实测形态 1**（建筑版 ~~+ AI 对话按钮~~【AI已下架】）~~ ✅
 2. ~~写形态 2 三件套（装备类 / 描述符 / 配方），先**不出包**，编译验证能过~~ ✅
 3. ~~加一个里程碑解锁便携终端 + 更新说明书~~ ✅
 4. ~~编译 → 部署 → 实测形态 2~~ ✅ 编译部署完成，**等用户实测**
@@ -260,7 +260,7 @@ Source/WirelessTerminal/WirelessTerminalEquipment.cpp  (261 行)
 - **`EndPlay()` 兜底**：玩家死亡 / 关卡卸载 / 面板还开着时物品被丢弃 —— 不兜底会留个幽灵 UI。
 - **`CreateWidget<UWirelessTerminalPanelWidget>(PC, ...)` + `AddToViewport(10)` + `SetInputMode()`**：
   和固定终端完全一样的创建路径，`SetInputMode()` 是 `UFGInteractWidget` 的 BlueprintNativeEvent，
-  不调的话 AI 对话框收不到键盘输入。
+  不调的话面板收不到键盘输入。（原写 AI 对话框，AI 功能已下架）
 - **幂等**：`OpenPanel()` 开头 `if (PanelWidget) return;` —— Equip 可能跑两次（热键栏重选、存档重载）。
 - **联机边界**：装备类**只开关 UI**，不读不写任何游戏状态，业务全走原来那套 `UWirelessTerminalRCO`。
 
@@ -284,7 +284,7 @@ Source/WirelessTerminal/WirelessTerminalEquipment.cpp  (261 行)
   `AWirelessTerminalEquipment` / `UWirelessTerminalEquipDescriptor` /
   `UWirelessTerminalEquipRecipe` / `便携终端` / `BP_WorkshopComponent`。
 - 部署 28/28；zip = 工程 = game = local 三处 md5 全一致（Steam `40feedf1f5b0`）。
-- 发布 zip 9 / 7 条目，pdb=0，AI ini 已注入。
+- 发布 zip 9 / 7 条目，pdb=0。（原 AI ini 已随 AI 功能下架）
 
 ---
 

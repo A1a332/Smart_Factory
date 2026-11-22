@@ -28,9 +28,9 @@ UWTMakeTreeCommandlet::UWTMakeTreeCommandlet()
 
 int32 UWTMakeTreeCommandlet::Main(const FString& Params)
 {
-    // ★2026-11-07 修正：无头编辑器里 /Smart_Factory/ 未注册为包根，
-    // 导致 LongPackageNameToFilename 报 "Path does not map to any roots" 而崩溃（rc=3）。
-    // 这里手动把 /Smart_Factory/ 挂到本 mod 的 Content 目录（cook 时 PackageStore 固化同名包，运行时一致）。
+ // 修正：无头编辑器里 /Smart_Factory/ 未注册为包根，
+ // 导致 LongPackageNameToFilename 报 "Path does not map to any roots" 而崩溃（rc=3）。
+ // 这里手动把 /Smart_Factory/ 挂到本 mod 的 Content 目录（cook 时 PackageStore 固化同名包，运行时一致）。
     {
         FString ModContent = FPaths::ProjectDir();
         ModContent = FPaths::Combine(ModContent, TEXT("Mods/Smart_Factory/Content"));
@@ -43,12 +43,12 @@ int32 UWTMakeTreeCommandlet::Main(const FString& Params)
         UE_LOG(LogWTMakeTree, Warning, TEXT("Registered mount point /Smart_Factory/ -> %s"), *ModContent);
     }
 
-    // ★0.2.137 改名：编辑器按插件目录名挂载，目录已改 Smart_Factory
+ // 改名：编辑器按插件目录名挂载，目录已改 Smart_Factory
     const FString AssetPath = TEXT("/Smart_Factory/Research/BP_WT_ResearchTree");
     const FName   AssetName = FName("BP_WT_ResearchTree");
 
-    // Remove a stale on-disk asset so SavePackage doesn't refuse with
-    // "asset only partially loaded".
+ // Remove a stale on-disk asset so SavePackage doesn't refuse with
+ // "asset only partially loaded".
     const FString ExistingFilename = FPackageName::LongPackageNameToFilename(
         AssetPath, FPackageName::GetAssetPackageExtension());
     if (IFileManager::Get().FileExists(*ExistingFilename))
@@ -67,7 +67,7 @@ int32 UWTMakeTreeCommandlet::Main(const FString& Params)
         return 1;
     }
 
-    // --- create the Blueprint -----------------------------------------------------
+ // --- create the Blueprint -----------------------------------------------------
     UBlueprint* BP = FKismetEditorUtilities::CreateBlueprint(
         ParentClass, Pkg, AssetName, BPTYPE_Normal,
         UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass(), FName());
@@ -77,15 +77,15 @@ int32 UWTMakeTreeCommandlet::Main(const FString& Params)
         return 1;
     }
 
-    // Compile so the GeneratedClass/CDO exist and are stable before we mutate them.
+ // Compile so the GeneratedClass/CDO exist and are stable before we mutate them.
     FKismetEditorUtilities::CompileBlueprint(BP);
     UE_LOG(LogWTMakeTree, Warning, TEXT("Compile status=%d (UpToDate=%d)"),
         (int32)BP->Status, (int32)(BP->Status == BS_UpToDate || BP->Status == BS_UpToDateWithWarnings));
 
-    // --- bake the 56 MAM nodes into the tree CDO (robust path) -------------------
-    // If this produces 0 nodes (e.g. a referenced class isn't loadable in the editor),
-    // we still save the empty asset; the runtime WT_BuildResearchTrees() will then
-    // populate the live CDO as a fallback.
+ // --- bake the 56 MAM nodes into the tree CDO (robust path) -------------------
+ // If this produces 0 nodes (e.g. a referenced class isn't loadable in the editor),
+ // we still save the empty asset; the runtime WT_BuildResearchTrees() will then
+ // populate the live CDO as a fallback.
     UClass* GenClass = BP->GeneratedClass;
     if (GenClass)
     {
@@ -108,7 +108,7 @@ int32 UWTMakeTreeCommandlet::Main(const FString& Params)
         UE_LOG(LogWTMakeTree, Error, TEXT("BP->GeneratedClass is null after compile; saving empty asset (runtime fallback)."));
     }
 
-    // --- save ---------------------------------------------------------------------
+ // --- save ---------------------------------------------------------------------
     Pkg->MarkPackageDirty();
     const FString Filename = FPackageName::LongPackageNameToFilename(
         AssetPath, FPackageName::GetAssetPackageExtension());

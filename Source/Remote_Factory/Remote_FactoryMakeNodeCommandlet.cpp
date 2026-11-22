@@ -26,7 +26,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogWTMakeNode, Log, All);
 
 namespace
 {
-    // Find the first non-exec pin of a node matching the given direction.
+ // Find the first non-exec pin of a node matching the given direction.
     UEdGraphPin* FindPinByName(UK2Node* Node, const FName& Name, EEdGraphPinDirection Dir)
     {
         if (!Node) return nullptr;
@@ -51,15 +51,15 @@ UWTMakeNodeCommandlet::UWTMakeNodeCommandlet()
 
 int32 UWTMakeNodeCommandlet::Main(const FString& Params)
 {
-    // ★0.2.137 改名：编辑器按插件目录名挂载，目录已改 Smart_Factory
+ // 改名：编辑器按插件目录名挂载，目录已改 Smart_Factory
     const FString AssetPath = TEXT("/Smart_Factory/Research/BP_WT_ResearchNode");
     const FName   AssetName = FName("BP_WT_ResearchNode");
 
-    // --- clear any stale on-disk asset so SavePackage doesn't refuse ---------------
-    // The mod's Content is auto-mounted by the editor; a previously generated
-    // BP_WT_ResearchNode.uasset left on disk causes SavePackage to fail with
-    // "asset only partially loaded". (The deployment pipeline deletes the file before
-    // launching this commandlet, so this is a belt-and-suspenders cleanup.)
+ // --- clear any stale on-disk asset so SavePackage doesn't refuse ---------------
+ // The mod's Content is auto-mounted by the editor; a previously generated
+ // BP_WT_ResearchNode.uasset left on disk causes SavePackage to fail with
+ // "asset only partially loaded". (The deployment pipeline deletes the file before
+ // launching this commandlet, so this is a belt-and-suspenders cleanup.)
     const FString ExistingFilename = FPackageName::LongPackageNameToFilename(AssetPath, FPackageName::GetAssetPackageExtension());
     if (IFileManager::Get().FileExists(*ExistingFilename))
     {
@@ -77,7 +77,7 @@ int32 UWTMakeNodeCommandlet::Main(const FString& Params)
         return 1;
     }
 
-    // --- create the Blueprint -----------------------------------------------------
+ // --- create the Blueprint -----------------------------------------------------
     UBlueprint* BP = FKismetEditorUtilities::CreateBlueprint(
         ParentClass, Pkg, AssetName, BPTYPE_Normal,
         UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass(), FName());
@@ -87,7 +87,7 @@ int32 UWTMakeNodeCommandlet::Main(const FString& Params)
         return 1;
     }
 
-    // --- create the GetNodeSchematic override function graph ----------------------
+ // --- create the GetNodeSchematic override function graph ----------------------
     UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(
         BP, FName("GetNodeSchematic"), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
     if (!Graph)
@@ -95,11 +95,11 @@ int32 UWTMakeNodeCommandlet::Main(const FString& Params)
         UE_LOG(LogWTMakeNode, Error, TEXT("CreateNewGraph failed"));
         return 1;
     }
-    // AddFunctionGraph<UClass> uses ParentClass as the signature source, so the entry/result
-    // nodes are scaffolded for the inherited GetNodeSchematic (incl. its ReturnValue pin).
+ // AddFunctionGraph<UClass> uses ParentClass as the signature source, so the entry/result
+ // nodes are scaffolded for the inherited GetNodeSchematic (incl. its ReturnValue pin).
     FBlueprintEditorUtils::AddFunctionGraph<UClass>(BP, Graph, /*bIsUserCreated=*/false, ParentClass);
 
-    // --- locate the auto-generated scaffold nodes --------------------------------
+ // --- locate the auto-generated scaffold nodes --------------------------------
     UK2Node_FunctionEntry*      Entry = nullptr;
     UK2Node_CallParentFunction* ParentCall = nullptr;
     UK2Node_FunctionResult*     Result = nullptr;
@@ -112,12 +112,12 @@ int32 UWTMakeNodeCommandlet::Main(const FString& Params)
     UE_LOG(LogWTMakeNode, Warning, TEXT("Scaffold nodes: Entry=%s ParentCall=%s Result=%s"),
         *GetNameSafe(Entry), *GetNameSafe(ParentCall), *GetNameSafe(Result));
 
-    // --- add a variable-get for the inherited mNodeSchematic property ------------
-    // Use SetSelfMember (not SetExternalMember): mNodeSchematic is a member of this
-    // node instance (inherited from UWTResearchTreeNode), so the compiler supplies the
-    // function's "self" context automatically. SetExternalMember would force an explicit
-    // object pin that a BlueprintImplementableEvent override's entry node does not expose,
-    // which makes the compiler cull the node -> "invalid target" compile error.
+ // --- add a variable-get for the inherited mNodeSchematic property ------------
+ // Use SetSelfMember (not SetExternalMember): mNodeSchematic is a member of this
+ // node instance (inherited from UWTResearchTreeNode), so the compiler supplies the
+ // function's "self" context automatically. SetExternalMember would force an explicit
+ // object pin that a BlueprintImplementableEvent override's entry node does not expose,
+ // which makes the compiler cull the node -> "invalid target" compile error.
     FGraphNodeCreator<UK2Node_VariableGet> VarGetCreator(*Graph);
     UK2Node_VariableGet* VarGet = VarGetCreator.CreateNode();
     VarGet->VariableReference.SetSelfMember(FName("mNodeSchematic"));
@@ -131,11 +131,11 @@ int32 UWTMakeNodeCommandlet::Main(const FString& Params)
         UE_LOG(LogWTMakeNode, Warning, TEXT("  VarGet pin: %s dir=%d cat=%s"),
             *P->PinName.ToString(), (int32)P->Direction, *P->PinType.PinCategory.ToString());
     }
-    // NOTE: mNodeSchematic is referenced via SetSelfMember, so the compiler auto-resolves the
-    // function's "self" context for the variable-get. No explicit self-pin wiring is required
-    // (the BlueprintImplementableEvent override's entry node does not expose a self pin).
+ // NOTE: mNodeSchematic is referenced via SetSelfMember, so the compiler auto-resolves the
+ // function's "self" context for the variable-get. No explicit self-pin wiring is required
+ // (the BlueprintImplementableEvent override's entry node does not expose a self pin).
 
-    // --- break the default ParentCall -> Result data link so VarGet can drive it --
+ // --- break the default ParentCall -> Result data link so VarGet can drive it --
     if (ParentCall && Result)
     {
         if (UEdGraphPin* ParentOut = FindPinByName(ParentCall, TEXT("ReturnValue"), EGPD_Output))
@@ -148,7 +148,7 @@ int32 UWTMakeNodeCommandlet::Main(const FString& Params)
         }
     }
 
-    // --- wire VarGet -> Result.ReturnValue ---------------------------------------
+ // --- wire VarGet -> Result.ReturnValue ---------------------------------------
     UEdGraphPin* VarOut = FindPinByName(VarGet, TEXT("mNodeSchematic"), EGPD_Output);
     UEdGraphPin* ResultIn = Result ? FindPinByName(Result, TEXT("ReturnValue"), EGPD_Input) : nullptr;
     if (VarOut && ResultIn)
@@ -166,12 +166,12 @@ int32 UWTMakeNodeCommandlet::Main(const FString& Params)
         return 1;
     }
 
-    // --- compile ----------------------------------------------------------------
+ // --- compile ----------------------------------------------------------------
     FKismetEditorUtilities::CompileBlueprint(BP);
     UE_LOG(LogWTMakeNode, Warning, TEXT("Compile status=%d (UpToDate=%d)"),
         (int32)BP->Status, (int32)(BP->Status == BS_UpToDate || BP->Status == BS_UpToDateWithWarnings));
 
-    // --- save --------------------------------------------------------------------
+ // --- save --------------------------------------------------------------------
     Pkg->MarkPackageDirty();
     const FString Filename = FPackageName::LongPackageNameToFilename(AssetPath, FPackageName::GetAssetPackageExtension());
     if (Filename.IsEmpty())

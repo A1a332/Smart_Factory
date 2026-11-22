@@ -12,25 +12,24 @@ ARemote_FactoryBuildable::ARemote_FactoryBuildable()
 {
     PrimaryActorTick.bCanEverTick = false;
 
-    // The mesh component MUST be named "MainMesh": AFGBuildableHologram looks the preview geometry
-    // up by that exact name when the player is placing the building. Any other name and the
-    // placement ghost is invisible even though the building itself works.
+ // 网格组件必须命名为 "MainMesh"：AFGBuildableHologram 在玩家放置建筑时
+ // 就按这个确切名字查找预览几何体。换任何其他名字，放置的幽灵预览都会隐形，
+ // 即使建筑本身能正常使用。
     UStaticMeshComponent* MeshComp = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("MainMesh"));
     if (MeshComp)
     {
         MeshComp->SetupAttachment(RootComponent);
 
-        // A vanilla, always-cooked mesh keeps this mod asset-free. The console reads as a squat
-        // pedestal; the scale below makes it about chest height so it looks like something you
-        // walk up to and interact with.
+ // 用原版已 cook 的网格让本 mod 不带任何资产。控制台看起来是个矮底座；
+ // 下面的缩放把它调到约胸口高度，看起来像可以走上前去交互的东西。
         static ConstructorHelpers::FObjectFinder<UStaticMesh> ConsoleMeshFinder(
             TEXT("/Engine/BasicShapes/Cube.Cube"));
         if (ConsoleMeshFinder.Succeeded())
         {
             MeshComp->SetStaticMesh(ConsoleMeshFinder.Object);
         }
-        // Relative (not world) transforms: this runs in the constructor, where the actor has no
-        // world transform yet, and the parent root is Static mobility.
+ // 用相对（而不是世界）变换：这是在构造函数里运行的，actor 还没有世界变换，
+ // 且父根组件的移动性是 Static。
         MeshComp->SetRelativeScale3D(FVector(0.6f, 0.6f, 1.2f));
         MeshComp->SetRelativeLocation(FVector(0.f, 0.f, 60.f));
         MeshComp->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
@@ -49,11 +48,11 @@ FText ARemote_FactoryBuildable::GetTerminalDisplayName()
 
 void ARemote_FactoryBuildable::MakeUseableWithPanel()
 {
-    // mIsUseable and mInteractWidgetSoftClass are private on AFGBuildable, and the shipped SDK
-    // header does not expose them at all. Reflection is the only way in, and it is also the
-    // documented pair the game's interaction check reads:
-    //   * mIsUseable            -> "pressing E on this building does something"
-    //   * mInteractWidgetSoftClass -> which UFGInteractWidget to spawn for it
+ // mIsUseable and mInteractWidgetSoftClass are private on AFGBuildable, and the shipped SDK
+ // header does not expose them at all. Reflection is the only way in, and it is also the
+ // documented pair the game's interaction check reads:
+ // * mIsUseable -> "pressing E on this building does something"
+ // * mInteractWidgetSoftClass -> which UFGInteractWidget to spawn for it
     const UClass* PanelClass = URemote_FactoryPanelWidget::StaticClass();
 
     if (FBoolProperty* UseableProp = FindFProperty<FBoolProperty>(AFGBuildable::StaticClass(), TEXT("mIsUseable")))
@@ -87,9 +86,9 @@ void ARemote_FactoryBuildable::BeginPlay()
 {
     Super::BeginPlay();
 
-    // Re-assert the interaction wiring at runtime. A building spawned from a save or from the
-    // build gun goes through the CDO copy, and if the soft class ever failed to resolve during
-    // construction this is the second chance to get it right.
+ // Re-assert the interaction wiring at runtime. A building spawned from a save or from the
+ // build gun goes through the CDO copy, and if the soft class ever failed to resolve during
+ // construction this is the second chance to get it right.
     MakeUseableWithPanel();
 
     WT_LOGF(TEXT("[buildable] Remote Factory placed at %s"), *GetActorLocation().ToString());

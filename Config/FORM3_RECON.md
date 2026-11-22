@@ -13,7 +13,7 @@ WirelessTerminal 现有 22 个源文件，形态 1（建筑版）+ 形态 2（�
 |---|---|---|
 | `UWirelessTerminalPanelWidget` | 高 | 三栏 UI 全在 C++ 里 build（无 UMG 资产），新增区块只需在 `RebuildWidget()` 里插控件 |
 | `UWirelessTerminalRCO` | 高 | 4 个 Server RPC + 4 个 Client RPC + 4 个本地委托，形态 3 所有新功能照此模式加 |
-| `UWirelessTerminalChatWidget` | 高 | B 的对话逻辑不用重写，只需换一个「被谁唤起」的入口 |
+| `UWirelessTerminalChatWidget` | — | AI 对话功能已下架（2026-11-20），不再考虑 |
 | `UWirelessTerminalRegistry` | 中 | 新增建筑/配方/里程碑照抄现有注册路径 |
 | `WirelessTerminalTypes.h` | 中 | `EWT_MachineCategory` 加枚举项即可在左栏多一类 |
 
@@ -102,7 +102,7 @@ bool IsBridgeConnected();
 
 ---
 
-## 2. B —— AI 对话全局快捷键（不打开终端即可唤起）
+## 2. B —— AI 对话全局快捷键（已下架，2026-11-20 用户决定，以下仅为历史存档）
 
 ### 2.1 ★ 核心约束：本 mod 零 `.uasset`
 

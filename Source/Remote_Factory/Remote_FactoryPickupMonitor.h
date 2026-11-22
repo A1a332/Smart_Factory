@@ -5,7 +5,7 @@
 #include "Remote_FactoryCollectibles.h"
 
 /**
- * ★0.2.127: global pickup monitor -- the reliable "already collected" source.
+ * : global pickup monitor -- the reliable "already collected" source.
  *
  * WHY: pickup actors (slugs / spheres / loops / forage foods) leave the live scan's visibility
  * the instant they are picked up (mDestroyOnPickup destroys the actor), so any scheme that
@@ -23,61 +23,61 @@
 class FWTPickupMonitor : public FTickableGameObject
 {
 public:
-    /** Lazily create the singleton (no-op after the first call). */
+ /** Lazily create the singleton (no-op after the first call). */
     static void EnsureCreated();
 
-    //~ FTickableGameObject
+ //~ FTickableGameObject
     virtual void Tick(float DeltaTime) override;
     virtual ETickableTickType GetTickableTickType() const override
     {
-        // Always tick even when the game is paused (a paused world must still record pickups).
+ // Always tick even when the game is paused (a paused world must still record pickups).
         return ETickableTickType::Always;
     }
     virtual TStatId GetStatId() const override
     {
         RETURN_QUICK_DECLARE_CYCLE_STAT(FWTPickupMonitor, STATGROUP_Tickables);
     }
-    //~ End FTickableGameObject
+ //~ End FTickableGameObject
 
 private:
     FWTPickupMonitor() = default;
 
-    /** Refresh the spawn-key cache from collectibles.json if stale. */
+ /** Refresh the spawn-key cache from collectibles.json if stale. */
     void RefreshSpawnCache();
 
-    /** Find the board spawn index for (Kind, Loc) within a +-1 m neighbourhood, or INDEX_NONE. */
+ /** Find the board spawn index for (Kind, Loc) within a +-1 m neighbourhood, or INDEX_NONE. */
     int32 FindSpawnIndex(uint8 Kind, const FVector& Loc) const;
 
-    /** Current game world to scan (first game world in the world context list). */
+ /** Current game world to scan (first game world in the world context list). */
     UWorld* GetPlayWorld() const;
 
-    /** Local player pawn location, used to gate present->absent against stream-out false positives. */
+ /** Local player pawn location, used to gate present->absent against stream-out false positives. */
     FVector GetPlayerLocation(UWorld* World) const;
 
     float Accum = 0.f;
 
-    /** kind|rx|ry|rz -> index into SpawnList (same key scheme as FWTCollectibles::CollectibleKey). */
+ /** kind|rx|ry|rz -> index into SpawnList (same key scheme as FWTCollectibles::CollectibleKey). */
     TMap<FString, int32> SpawnIdxByKey;
-    /** kind|rx|ry|rz -> board spawn location (for present->absent proximity gating). */
+ /** kind|rx|ry|rz -> board spawn location (for present->absent proximity gating). */
     TMap<FString, FVector> SpawnLocByKey;
     TArray<FWT_CollectibleSpawn> SpawnList;
     double SpawnCacheTime = -1e9;
 
-    /** Board spawns seen present AND near the player in the PREVIOUS poll. Used for present->absent
-     *  detection; only near+present counts as a baseline so a far-away, streamed-out spawn is never
-     *  mistaken for a collection. (0.2.130) */
+ /** Board spawns seen present AND near the player in the PREVIOUS poll. Used for present->absent
+ * detection; only near+present counts as a baseline so a far-away, streamed-out spawn is never
+ * mistaken for a collection. () */
     TSet<FString> PreviousPresent;
 
-    /** Spawns that were near + absent for exactly ONE poll. Confirmed as collected on the next poll
-     *  so teleport-right-next-to-an-item-and-grab-it (which is never observed "present") is still
-     *  caught, without false-positiving on items that simply have not streamed in yet. (0.2.130) */
+ /** Spawns that were near + absent for exactly ONE poll. Confirmed as collected on the next poll
+ * so teleport-right-next-to-an-item-and-grab-it (which is never observed "present") is still
+ * caught, without false-positiving on items that simply have not streamed in yet. () */
     TSet<FString> PendingAbsent;
 
-    /** Parallel to SpawnList: the CollectibleKey for each board spawn, cached in RefreshSpawnCache so
-     *  the per-poll board scan does not re-allocate a key string for every one of the ~7000 spawns. (0.2.130) */
+ /** Parallel to SpawnList: the CollectibleKey for each board spawn, cached in RefreshSpawnCache so
+ * the per-poll board scan does not re-allocate a key string for every one of the ~7000 spawns. () */
     TArray<FString> CachedKeys;
 
-    /** In-memory collected set, kept in sync with RF_collected.json. */
+ /** In-memory collected set, kept in sync with RF_collected.json. */
     TSet<FString> CollectedKeys;
     bool bCollectedLoaded = false;
 };

@@ -7,7 +7,7 @@
 /**
  * Editor-only commandlet (run via UnrealEditor <project> -run=WTMakeTree) that
  * authors the research-TREE Blueprint asset
- *   Mods/Remote_Factory/Content/Research/BP_WT_ResearchTree.uasset
+ * Mods/Remote_Factory/Content/Research/BP_WT_ResearchTree.uasset
  * as a child of UWTResearchTreeMerged, and bakes the 56 MAM nodes into it by
  * reusing the proven UWTResearchTreeBase::ConfigureMergedTree() layout logic.
  *

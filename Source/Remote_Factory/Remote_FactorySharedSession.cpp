@@ -9,27 +9,27 @@
 
 namespace
 {
-    /** One player currently looking at a terminal. */
+ /** One player currently looking at a terminal. */
     struct FWTViewerEntry
     {
         TWeakObjectPtr<AFGPlayerController> Controller;
 
-        /** Which terminal they are looking at. The owner is the first viewer of the SAME terminal,
-         *  so two independent terminals in a big base each get their own owner. */
+ /** Which terminal they are looking at. The owner is the first viewer of the SAME terminal,
+ * so two independent terminals in a big base each get their own owner. */
         TWeakObjectPtr<AFGBuildable> Terminal;
 
-        /** Cached for the roster readout; a display name is pure UI sugar. */
+ /** Cached for the roster readout; a display name is pure UI sugar. */
         FString DisplayName;
     };
 
-    /**
-     * Process-wide roster.
-     *
-     * Keyed by world so a client that travels between levels (or a host that reloads) starts from a
-     * clean slate rather than inheriting a roster full of dead controllers. In practice there is
-     * exactly one world at a time; the map exists to make that assumption explicit and cheap to
-     * unwind rather than relying on it implicitly.
-     */
+ /**
+ * Process-wide roster.
+ *
+ * Keyed by world so a client that travels between levels (or a host that reloads) starts from a
+ * clean slate rather than inheriting a roster full of dead controllers. In practice there is
+ * exactly one world at a time; the map exists to make that assumption explicit and cheap to
+ * unwind rather than relying on it implicitly.
+ */
     TMap<TWeakObjectPtr<UWorld>, TArray<FWTViewerEntry>> GViewers;
 
     TArray<FWTViewerEntry>* FindRoster(UWorld* World)
@@ -41,7 +41,7 @@ namespace
         return GViewers.Find(TWeakObjectPtr<UWorld>(World));
     }
 
-    /** Drop entries whose controller or terminal has been destroyed. */
+ /** Drop entries whose controller or terminal has been destroyed. */
     void PruneRoster(TArray<FWTViewerEntry>& Roster)
     {
         Roster.RemoveAll([](const FWTViewerEntry& E)
@@ -50,7 +50,7 @@ namespace
         });
     }
 
-    /** The owner is the first live viewer of the given terminal. */
+ /** The owner is the first live viewer of the given terminal. */
     const FWTViewerEntry* FindOwnerFor(const TArray<FWTViewerEntry>& Roster, const AFGBuildable* Terminal)
     {
         for (const FWTViewerEntry& E : Roster)
@@ -63,13 +63,13 @@ namespace
         return nullptr;
     }
 
-    /** A player's name for the roster readout, tolerant of a missing player state. */
+ /** A player's name for the roster readout, tolerant of a missing player state. */
     FString NameOf(const AFGPlayerController* PC)
     {
         if (!PC)
         {
-            // The player name itself is user data and must not be translated; only this
-            // fallback is our copy, and it is never shown without a name beside it.
+ // The player name itself is user data and must not be translated; only this
+ // fallback is our copy, and it is never shown without a name beside it.
             return WT_LOCTEXT("Player_Unknown", "Unknown player").ToString();
         }
         if (const APlayerState* PS = PC->PlayerState)
@@ -96,8 +96,8 @@ namespace Remote_FactoryShared
         TArray<FWTViewerEntry>& Roster = GViewers.FindOrAdd(TWeakObjectPtr<UWorld>(World));
         PruneRoster(Roster);
 
-        // Always clear an existing entry first: re-announcing is legal (a rescan, a terminal switch)
-        // and "remove then insert" is the only version that cannot leave a stale terminal behind.
+ // Always clear an existing entry first: re-announcing is legal (a rescan, a terminal switch)
+ // and "remove then insert" is the only version that cannot leave a stale terminal behind.
         Roster.RemoveAll([PC](const FWTViewerEntry& E)
         {
             return E.Controller.Get() == PC;
@@ -123,13 +123,13 @@ namespace Remote_FactoryShared
         TArray<FWTViewerEntry>* Roster = FindRoster(World);
         if (!Roster || !PC)
         {
-            // No roster at all means nobody has announced; never lock a player out of their own
-            // terminal over missing bookkeeping.
+ // No roster at all means nobody has announced; never lock a player out of their own
+ // terminal over missing bookkeeping.
             return true;
         }
         PruneRoster(*Roster);
 
-        // Find this player's terminal, then ask who owns that terminal.
+ // Find this player's terminal, then ask who owns that terminal.
         const AFGBuildable* Terminal = nullptr;
         for (const FWTViewerEntry& E : *Roster)
         {

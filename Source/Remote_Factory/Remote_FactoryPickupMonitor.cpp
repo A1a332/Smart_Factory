@@ -12,7 +12,7 @@
 #include "FGDropPod.h"
 
 // ----------------------------------------------------------------------------
-// FWTPickupMonitor (★0.2.127) -- see header for the design rationale.
+// FWTPickupMonitor () -- see header for the design rationale.
 // ----------------------------------------------------------------------------
 
 void FWTPickupMonitor::EnsureCreated()
@@ -75,9 +75,9 @@ void FWTPickupMonitor::RefreshSpawnCache()
 
 int32 FWTPickupMonitor::FindSpawnIndex(uint8 Kind, const FVector& Loc) const
 {
-    // The pickup actor sits exactly at its spawn point, but rounding both sides to the nearest
-    // metre can straddle a cell border (e.g. 100.6 -> 101 vs 100.4 -> 100). Probe the 3x3x3
-    // neighbourhood so a sub-metre offset can never miss.
+ // The pickup actor sits exactly at its spawn point, but rounding both sides to the nearest
+ // metre can straddle a cell border (e.g. 100.6 -> 101 vs 100.4 -> 100). Probe the 3x3x3
+ // neighbourhood so a sub-metre offset can never miss.
     const int32 RX = FMath::RoundToInt(Loc.X / 100.f);
     const int32 RY = FMath::RoundToInt(Loc.Y / 100.f);
     const int32 RZ = FMath::RoundToInt(Loc.Z / 100.f);
@@ -116,7 +116,7 @@ FVector FWTPickupMonitor::GetPlayerLocation(UWorld* World) const
 
 void FWTPickupMonitor::Tick(float DeltaTime)
 {
-    // Poll cadence: 0.5 s.
+ // Poll cadence: 0.5 s.
     Accum += DeltaTime;
     if (Accum < 0.5f)
     {
@@ -141,23 +141,23 @@ void FWTPickupMonitor::Tick(float DeltaTime)
 
     const FVector PlayerLoc = GetPlayerLocation(World);
     const bool bHavePlayer = !PlayerLoc.IsZero();
-    // A spawn is only concluded "collected" when the player is within this radius of it, so a
-    // far-away collectible that simply streams out is never mistaken for a collection.
+ // A spawn is only concluded "collected" when the player is within this radius of it, so a
+ // far-away collectible that simply streams out is never mistaken for a collection.
     const float PickupGateRadius = 75.f * 100.f; // 75 m
 
-    // Tighter gate for the "never seen present" branch (teleport + instant pickup). A spawn concluded
-    // collected purely from absence must be very close to the player -- within streaming range so an
-    // uncollected item is guaranteed loaded (no false-positive on a not-yet-streamed-in spawn). (0.2.130)
+ // Tighter gate for the "never seen present" branch (teleport + instant pickup). A spawn concluded
+ // collected purely from absence must be very close to the player -- within streaming range so an
+ // uncollected item is guaranteed loaded (no false-positive on a not-yet-streamed-in spawn). ()
     const float PickupGateRadiusTight = 20.f * 100.f; // 20 m
 
     bool bDirty = false;
-    // Spawns that currently have a live, UNPICKED actor in the world (== "present this poll").
+ // Spawns that currently have a live, UNPICKED actor in the world (== "present this poll").
     TSet<FString> CurrentLiveKeys;
 
-    // ---- Pass 1: live collectible actors -> build the present set + catch the IsPickedUp() window. ----
-    // AFGItemPickup (slugs / spheres / loops / forage foods) is DESTROYED the instant it is picked
-    // up, but IsPickedUp() is briefly observable before destruction; AFGDropPod persists, so
-    // HasBeenLooted() is reliably observable on the live actor.
+ // ---- Pass 1: live collectible actors -> build the present set + catch the IsPickedUp() window. ----
+ // AFGItemPickup (slugs / spheres / loops / forage foods) is DESTROYED the instant it is picked
+ // up, but IsPickedUp() is briefly observable before destruction; AFGDropPod persists, so
+ // HasBeenLooted() is reliably observable on the live actor.
     for (TActorIterator<AFGItemPickup> It(World); It; ++It)
     {
         AFGItemPickup* Pickup = *It;
@@ -174,9 +174,9 @@ void FWTPickupMonitor::Tick(float DeltaTime)
         const int32 SpawnIdx = FindSpawnIndex(Kind, Pickup->GetActorLocation());
         if (SpawnIdx == INDEX_NONE)
         {
-            // Diagnostic (0.2.130, per 大肥鱼): a recognized collectible that is NOT on the board
-            // spawns list -- lets us confirm nothing is being silently skipped. Verbose to stay quiet
-            // in shipping.
+ // Diagnostic (, per ): a recognized collectible that is NOT on the board
+ // spawns list -- lets us confirm nothing is being silently skipped. Verbose to stay quiet
+ // in shipping.
             if (!Pickup->IsPickedUp())
             {
                 UE_LOG(LogRemote_Factory, Verbose,
@@ -202,8 +202,8 @@ void FWTPickupMonitor::Tick(float DeltaTime)
         }
     }
 
-    // AFGDropPod (crash pods) persists after looting, so HasBeenLooted() is reliably observable on
-    // the live actor -- record directly.
+ // AFGDropPod (crash pods) persists after looting, so HasBeenLooted() is reliably observable on
+ // the live actor -- record directly.
     for (TActorIterator<AFGDropPod> It(World); It; ++It)
     {
         AFGDropPod* Pod = *It;
@@ -232,13 +232,13 @@ void FWTPickupMonitor::Tick(float DeltaTime)
         }
     }
 
-    // ---- Pass 2: BOARD-CENTRIC collection detection (robust against teleport + instant pickup). ----
-    // The old design only promoted a spawn to "collected" when it had been seen present in a PREVIOUS
-    // poll and went absent -- so teleporting right next to an item and grabbing it within one poll
-    // window (streaming-in and destruction collide in the same poll) was never detected (大肥鱼, 0.2.130).
-    // We now iterate every board spawn, query its live state directly, and conclude "collected" only
-    // when the player is near (gate) AND the actor is absent -- confirmed across two polls
-    // (PendingAbsent) so not-yet-streamed-in items are not false-flagged.
+ // ---- Pass 2: BOARD-CENTRIC collection detection (robust against teleport + instant pickup). ----
+ // The old design only promoted a spawn to "collected" when it had been seen present in a PREVIOUS
+ // poll and went absent -- so teleporting right next to an item and grabbing it within one poll
+ // window (streaming-in and destruction collide in the same poll) was never detected (, ).
+ // We now iterate every board spawn, query its live state directly, and conclude "collected" only
+ // when the player is near (gate) AND the actor is absent -- confirmed across two polls
+ // (PendingAbsent) so not-yet-streamed-in items are not false-flagged.
     TSet<FString> NearPresent; // live AND near this poll == the baseline for present->absent
     if (bHavePlayer)
     {
@@ -261,12 +261,12 @@ void FWTPickupMonitor::Tick(float DeltaTime)
                 PendingAbsent.Remove(Key);
                 continue;
             }
-            // Not live in the world this poll.
+ // Not live in the world this poll.
             if (PreviousPresent.Contains(Key))
             {
-                // Seen present+near last poll, now gone -> genuine pickup. No tight gate needed because
-                // we already proved it was there; just require the player still within the wide gate so a
-                // player that ran far away doesn't retroactively conclude.
+ // Seen present+near last poll, now gone -> genuine pickup. No tight gate needed because
+ // we already proved it was there; just require the player still within the wide gate so a
+ // player that ran far away doesn't retroactively conclude.
                 if (Dist <= PickupGateRadius)
                 {
                     CollectedKeys.Add(Key);
@@ -277,9 +277,9 @@ void FWTPickupMonitor::Tick(float DeltaTime)
             }
             else if (Dist <= PickupGateRadiusTight)
             {
-                // Never observed present (e.g. teleport right next to it and grabbed it). Use a tight
-                // gate + two-poll confirmation so an uncollected, not-yet-streamed-in spawn is never
-                // false-flagged (streaming loads well within 20 m).
+ // Never observed present (e.g. teleport right next to it and grabbed it). Use a tight
+ // gate + two-poll confirmation so an uncollected, not-yet-streamed-in spawn is never
+ // false-flagged (streaming loads well within 20 m).
                 if (PendingAbsent.Contains(Key))
                 {
                     CollectedKeys.Add(Key);

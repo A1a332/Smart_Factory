@@ -1,5 +1,5 @@
 // 按存档持久化（per-save persistence）
-// 把「智能仓储」「里程碑货舱即刻返回」两个开关状态随存档保存 / 载入。
+// 把智能仓储里程碑货舱即刻返回两个开关状态随存档保存 / 载入。
 
 #include "Remote_FactorySave.h"
 
@@ -14,9 +14,9 @@
 static const int32 WT_SAVE_MAGIC   = 0x57464D53;
 static const int32 WT_SAVE_VERSION = 1;
 
-// ★2026-11-03：记录「本次会话里刚从存档恢复过设置」的那个 GameState。
-//   用于区分「读档进来」与「新开一局」：后者没有存档数据段，必须把两个开关复位成关。
-//   用弱引用，GameState 销毁后自动失效，不会悬空。
+// ：记录本次会话里刚从存档恢复过设置的那个 GameState。
+// 用于区分读档进来与新开一局：后者没有存档数据段，必须把两个开关复位成关。
+// 用弱引用，GameState 销毁后自动失效，不会悬空。
 static TWeakObjectPtr<AFGGameState> G_LastRestoredGameState;
 
 void Remote_FactorySave::InstallPerSaveHooks()
@@ -68,10 +68,10 @@ void Remote_FactorySave::InstallPerSaveHooks()
                 }
                 else
                 {
-                    // ★2026-11-03 补强：旧档 / 不含本 mod 数据段的档 → 必须【显式复位为关】。
-                    //   原因：GSmartWarehouseEnabled / GMilestoneCargoReturnEnabled 是进程级静态量，
-                    //   若本次会话先读过「开着」的存档，再读一个没有本数据段的档（或开新游戏），
-                    //   不复位就会残留成「开」，违反「只有新建存档才默认关」的要求。
+ // 补强：旧档 / 不含本 mod 数据段的档 → 必须【显式复位为关】。
+ // 原因：GSmartWarehouseEnabled / GMilestoneCargoReturnEnabled 是进程级静态量，
+ // 若本次会话先读过开着的存档，再读一个没有本数据段的档（或开新游戏），
+ // 不复位就会残留成开，违反只有新建存档才默认关的。
                     Remote_FactorySmartWarehouse::SetSmartWarehouseEnabled(false);
                     Remote_FactoryMilestoneCargoReturn::SetMilestoneCargoReturnEnabled(false);
                     Ar.Seek(Pos);   // 回退读取位置，不破坏存档
@@ -80,19 +80,19 @@ void Remote_FactorySave::InstallPerSaveHooks()
             }
         });
 
-    // ★2026-11-04 修正（两次）：
-    //   ① AFGGameState::Serialize 与基类 AActor::Serialize 同名 → 需显式签名消歧（否则 decltype 报 overloaded）。
-    //   ② 它是【虚函数 override】→ SML 钩虚函数必须提供样本对象实例解析实现地址，否则运行时断言崩溃
-    //      ("Attempt to hook virtual function override without providing object instance for implementation resolution")。
-    //   故用 UOBJECT_EXPLICIT：显式签名 + GetDefault<AFGGameState>()（CDO，随时可用）作样本实例。
+ // 修正（两次）
+ // ① AFGGameState::Serialize 与基类 AActor::Serialize 同名 → 需显式签名消歧（否则 decltype 报 overloaded）。
+ // ② 它是【虚函数 override】→ SML 钩虚函数必须提供样本对象实例解析实现地址，否则运行时断言崩溃
+ // ("Attempt to hook virtual function override without providing object instance for implementation resolution")。
+ // 故用 UOBJECT_EXPLICIT：显式签名 + GetDefault<AFGGameState>()（CDO，随时可用）作样本实例。
     SUBSCRIBE_UOBJECT_METHOD_EXPLICIT(void(AFGGameState::*)(FArchive&), AFGGameState, Serialize, MoveTemp(SaveHandler));
 
-    // ★2026-11-03 新开一局的复位：AFGGameState::BeginPlay 时，若这个 GameState 不是「刚从存档恢复过」的那个，
-    //   说明是新开的存档（没有本 mod 数据段）→ 两个开关复位为「关」，满足「只有新建存档才默认关」。
-    //   用弱引用比对，故与 Serialize(IsLoading) / BeginPlay 的先后顺序无关：
-    //     · 恢复发生在 BeginPlay 之前 → 弱引用已指向本实例 → 跳过复位，保留存档值；
-    //     · 恢复发生在 BeginPlay 之后 → 先复位成关，随后 Serialize 再恢复成存档值。
-    //   客户端跳过：这些功能都在服务端权威生效，客户端不要自行复位以免与服务端状态不一致。
+ // 新开一局的复位：AFGGameState::BeginPlay 时，若这个 GameState 不是刚从存档恢复过的那个，
+ // 说明是新开的存档（没有本 mod 数据段）→ 两个开关复位为关，满足只有新建存档才默认关。
+ // 用弱引用比对，故与 Serialize(IsLoading) / BeginPlay 的先后顺序无关
+ // · 恢复发生在 BeginPlay 之前 → 弱引用已指向本实例 → 跳过复位，保留存档值；
+ // · 恢复发生在 BeginPlay 之后 → 先复位成关，随后 Serialize 再恢复成存档值。
+ // 客户端跳过：这些功能都在服务端权威生效，客户端不要自行复位以免与服务端状态不一致。
     using FBeginPlayScope = TCallScope<void(*)(AFGGameState*)>;
     auto BeginPlayHandler = TFunction<void(FBeginPlayScope&, AFGGameState*)>(
         [](FBeginPlayScope& Scope, AFGGameState* Self)

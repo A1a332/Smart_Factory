@@ -26,13 +26,13 @@ class REMOTE_FACTORY_API ARemote_FactoryBuildable : public AFGBuildable
 public:
     ARemote_FactoryBuildable();
 
-    /** Human readable label, also used by the scan list. */
+ /** Human readable label, also used by the scan list. */
     static FText GetTerminalDisplayName();
 
 protected:
     virtual void BeginPlay() override;
 
 private:
-    /** Turn on mIsUseable and point mInteractWidgetSoftClass at our panel class. */
+ /** Turn on mIsUseable and point mInteractWidgetSoftClass at our panel class. */
     void MakeUseableWithPanel();
 };

@@ -12,12 +12,12 @@
 //
 // Paint order (later elements sit on top of earlier ones because each group uses
 // its own layer id):
-//   0  base vertical gradient
-//   1  technical grid (vertical + horizontal hairlines)
-//   2  horizontal scan lines
-//   3  outline rectangle
-//   4  four corner brackets
-//   5  sheen: an accent-tinted wash over the top band that fades out downwards
+// 0 base vertical gradient
+// 1 technical grid (vertical + horizontal hairlines)
+// 2 horizontal scan lines
+// 3 outline rectangle
+// 4 four corner brackets
+// 5 sheen: an accent-tinted wash over the top band that fades out downwards
 // Nothing here references a texture or a style asset, so there is no way for this
 // widget to paint an unresolvable resource (the exact failure mode that used to
 // crash the old panel). All colours come from the owning UWTTechBackground's
@@ -56,8 +56,8 @@ public:
         CornerLength     = InArgs._CornerLength;
         bDrawScanlines   = InArgs._bDrawScanlines;
 
-        // Purely decorative: never take part in hit testing, so clicks always reach the
-        // widgets stacked above us in the overlay.
+ // Purely decorative: never take part in hit testing, so clicks always reach the
+ // widgets stacked above us in the overlay.
         SetVisibility(EVisibility::HitTestInvisible);
     }
 
@@ -80,7 +80,7 @@ public:
         bDrawScanlines = bInScanlines;
     }
 
-    /** The deck never asks for room; it fills whatever its slot gives it. */
+ /** The deck never asks for room; it fills whatever its slot gives it. */
     virtual FVector2D ComputeDesiredSize(float LayoutScaleMultiplier) const override
     {
         return FVector2D::ZeroVector;
@@ -108,7 +108,7 @@ private:
 
 namespace
 {
-    /** One straight segment pushed as a single draw element. */
+ /** One straight segment pushed as a single draw element. */
     void DrawSegment(FSlateWindowElementList& Out, uint32 Layer, const FPaintGeometry& Geo,
                      const FVector2f& A, const FVector2f& B, const FLinearColor& Tint, float Thickness)
     {
@@ -136,7 +136,7 @@ int32 SWTTechDeck::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeom
 
     int32 Layer = LayerId;
 
-    // ---- 0) base vertical gradient -------------------------------------------
+ // ---- 0) base vertical gradient -------------------------------------------
     {
         TArray<FSlateGradientStop> Stops;
         Stops.Reserve(3);
@@ -148,8 +148,8 @@ int32 SWTTechDeck::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeom
     }
     ++Layer;
 
-    // ---- 1) technical grid ----------------------------------------------------
-    // Kept out of the last pixel column / row so it never doubles up with the outline.
+ // ---- 1) technical grid ----------------------------------------------------
+ // Kept out of the last pixel column / row so it never doubles up with the outline.
     {
         const float Step = FMath::Max(12.f, GridStep);
         for (float X = Step; X < W - 1.f; X += Step)
@@ -163,7 +163,7 @@ int32 SWTTechDeck::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeom
     }
     ++Layer;
 
-    // ---- 2) scan lines --------------------------------------------------------
+ // ---- 2) scan lines --------------------------------------------------------
     if (bDrawScanlines)
     {
         const float Step = FMath::Max(3.f, ScanStep);
@@ -174,7 +174,7 @@ int32 SWTTechDeck::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeom
     }
     ++Layer;
 
-    // ---- 3) outline -----------------------------------------------------------
+ // ---- 3) outline -----------------------------------------------------------
     {
         TArray<FVector2f> Rect;
         Rect.Reserve(5);
@@ -188,7 +188,7 @@ int32 SWTTechDeck::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeom
     }
     ++Layer;
 
-    // ---- 4) corner brackets ---------------------------------------------------
+ // ---- 4) corner brackets ---------------------------------------------------
     {
         const float L = FMath::Min(CornerLength, FMath::Min(W, H) * 0.18f);
         const float T = FMath::Max(1.5f, FrameThickness * 1.6f);
@@ -223,7 +223,7 @@ int32 SWTTechDeck::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeom
     }
     ++Layer;
 
-    // ---- 5) sheen over the top band -------------------------------------------
+ // ---- 5) sheen over the top band -------------------------------------------
     {
         FLinearColor SheenTop = FrameColor;
         SheenTop.A = FrameColor.A * 0.22f;
@@ -240,7 +240,7 @@ int32 SWTTechDeck::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeom
                                         EOrientation::Orient_Vertical, ESlateDrawEffect::None);
     }
 
-    // Keep the next sibling (the real panel content) strictly above the whole deck.
+ // Keep the next sibling (the real panel content) strictly above the whole deck.
     return Layer + 1;
 }
 
@@ -249,8 +249,8 @@ int32 SWTTechDeck::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeom
 UWTTechBackground::UWTTechBackground(const FObjectInitializer& ObjectInitializer)
     : Super(ObjectInitializer)
 {
-    // Shared palette: same cool cyan/near-black family as the panel's existing colours,
-    // but with a real gradient so the surface reads as a lit panel instead of a flat card.
+ // Shared palette: same cool cyan/near-black family as the panel's existing colours,
+ // but with a real gradient so the surface reads as a lit panel instead of a flat card.
     TopColor       = FLinearColor(0.070f, 0.115f, 0.150f, 1.f);
     MidColor       = FLinearColor(0.040f, 0.065f, 0.098f, 1.f);
     BottomColor    = FLinearColor(0.020f, 0.030f, 0.048f, 1.f);

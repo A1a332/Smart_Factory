@@ -29,12 +29,12 @@ class REMOTE_FACTORY_API AWTUpgradePowerStorageHologram : public AFGBuildableHol
 public:
     AWTUpgradePowerStorageHologram();
 
-    // ★0.2.50：骨骼电池体（SK_PowerStorage_01）不在引擎默认全息镜像范围（默认只镜像
-    // UStaticMeshComponent），导致幽灵投影缺件。重写以在 Super 之后确保骨骼体存在于预览树
-    // 并贴上全息材质（自动跟随 OK/WARNING/ERROR 三态）。
+ // ：骨骼电池体（SK_PowerStorage_01）不在引擎默认全息镜像范围（默认只镜像
+ // UStaticMeshComponent），导致幽灵投影缺件。重写以在 Super 之后确保骨骼体存在于预览树
+ // 并贴上全息材质（自动跟随 OK/WARNING/ERROR 三态）。
     virtual void SetPlacementMaterialState(EHologramMaterialState state) override;
 private:
-    // 找被镜像的主网格 SM_PowerStorage_01，骨骼体挂其下以继承 2.667× 缩放与位置。
+ // 找被镜像的主网格 SM_PowerStorage_01，骨骼体挂其下以继承 2.667× 缩放与位置。
     class UStaticMeshComponent* FindMainMesh() const;
 };
 
@@ -45,7 +45,7 @@ class REMOTE_FACTORY_API AWTUpgradeStorageHologram : public AFGBuildableHologram
 public:
     AWTUpgradeStorageHologram();
 
-    // ★0.2.48 云端机无限向上堆叠：同类机可叠在彼此正上方。
+ // 云端机无限向上堆叠：同类机可叠在彼此正上方。
     virtual bool IsValidHitResult(const FHitResult& hitResult) const override;
     virtual bool TrySnapToActor(const FHitResult& hitResult) override;
     virtual void GetIgnoredClearanceActors(TSet<AActor*>& ignoredActors) const override;
@@ -59,7 +59,7 @@ class REMOTE_FACTORY_API AWTUpgradeCloudDownloaderHologram : public AFGBuildable
 public:
     AWTUpgradeCloudDownloaderHologram();
 
-    // ★0.2.48 云端机无限向上堆叠：同类机可叠在彼此正上方。
+ // 云端机无限向上堆叠：同类机可叠在彼此正上方。
     virtual bool IsValidHitResult(const FHitResult& hitResult) const override;
     virtual bool TrySnapToActor(const FHitResult& hitResult) override;
     virtual void GetIgnoredClearanceActors(TSet<AActor*>& ignoredActors) const override;
@@ -73,7 +73,7 @@ class REMOTE_FACTORY_API AWTUpgradeCloudFluidUploaderHologram : public AFGBuilda
 public:
     AWTUpgradeCloudFluidUploaderHologram();
 
-    // ★0.2.48 云端机无限向上堆叠：同类机可叠在彼此正上方。
+ // 云端机无限向上堆叠：同类机可叠在彼此正上方。
     virtual bool IsValidHitResult(const FHitResult& hitResult) const override;
     virtual bool TrySnapToActor(const FHitResult& hitResult) override;
     virtual void GetIgnoredClearanceActors(TSet<AActor*>& ignoredActors) const override;
@@ -87,7 +87,7 @@ class REMOTE_FACTORY_API AWTUpgradeCloudFluidDownloaderHologram : public AFGBuil
 public:
     AWTUpgradeCloudFluidDownloaderHologram();
 
-    // ★0.2.48 云端机无限向上堆叠：同类机可叠在彼此正上方。
+ // 云端机无限向上堆叠：同类机可叠在彼此正上方。
     virtual bool IsValidHitResult(const FHitResult& hitResult) const override;
     virtual bool TrySnapToActor(const FHitResult& hitResult) override;
     virtual void GetIgnoredClearanceActors(TSet<AActor*>& ignoredActors) const override;

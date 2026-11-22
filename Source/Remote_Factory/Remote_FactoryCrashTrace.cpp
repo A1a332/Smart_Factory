@@ -4,8 +4,8 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 
-// ★0.2.36g 正式档（WT_ENABLE_TRACE=0）下整个实现体被剔除 ⇒ 本 TU 编译成空文件，
-//   [wt-trace] 的全部格式串与 zone 名都不进 .rdata。测试档（默认）行为不变。
+// 正式档（WT_ENABLE_TRACE=0）下整个实现体被剔除 ⇒ 本 TU 编译成空文件，
+// [wt-trace] 的全部格式串与 zone 名都不进 .rdata。测试档（默认）行为不变。
 #if WT_ENABLE_TRACE
 
 namespace
@@ -24,10 +24,10 @@ namespace
         int32 Depth = 0;
     };
 
-    /**
-     * All tracer state. A plain global: every member is POD or a weak pointer, so this can never
-     * participate in GC and can never dangle. No UObject is stored.
-     */
+ /**
+ * All tracer state. A plain global: every member is POD or a weak pointer, so this can never
+ * participate in GC and can never dangle. No UObject is stored.
+ */
     struct FWTZoneState
     {
         FWTZoneEvent Events[WT_TRACE_RING];
@@ -42,7 +42,7 @@ namespace
         bool bEnabled = true;
         bool bInDump = false;    // reentrancy guard
 
-        // ---- watchdog ----
+ // ---- watchdog ----
         TWeakObjectPtr<UWorld> World;
         FTSTicker::FDelegateHandle Handle;
         double LastFrameSeconds = 0.0;
@@ -53,7 +53,7 @@ namespace
 
     FWTZoneState GWT;
 
-    /** Innermost live frame that matches `Zone`, or INDEX_NONE. */
+ /** Innermost live frame that matches `Zone`, or INDEX_NONE. */
     int32 FindLive(const TCHAR* Zone)
     {
         for (int32 i = GWT.StackTop - 1; i >= 0; --i)
@@ -69,15 +69,15 @@ namespace
 
 namespace WTTrace
 {
-    /** Per-frame watchdog body. Forward-declared here because StartWatchdog's ticker lambda calls
-     *  it during StartWatchdog's own definition. */
+ /** Per-frame watchdog body. Forward-declared here because StartWatchdog's ticker lambda calls
+ * it during StartWatchdog's own definition. */
     void TickWatchdog();
 
     double Now()
     {
-        // FPlatformTime::Seconds is the monotonic wall clock; the engine frame counter is not
-        // available from static context, and QueryPerformanceCounter-derived time is enough to
-        // attribute a hitch to a function.
+ // FPlatformTime::Seconds is the monotonic wall clock; the engine frame counter is not
+ // available from static context, and QueryPerformanceCounter-derived time is enough to
+ // attribute a hitch to a function.
         return FPlatformTime::Seconds();
     }
 
@@ -105,8 +105,8 @@ namespace WTTrace
 
         if (bCoarse)
         {
-            // Unconditional: this is the breadcrumb a hard crash leaves behind. The last `>` without
-            // a matching `<` in the log names the function that was executing when the process died.
+ // Unconditional: this is the breadcrumb a hard crash leaves behind. The last `>` without
+ // a matching `<` in the log names the function that was executing when the process died.
             WT_WARNF(TEXT("[wt-trace] > %s"), Zone);
         }
     }
@@ -121,9 +121,9 @@ namespace WTTrace
         const double EndSeconds = FPlatformTime::Seconds();
         const double ElapsedMs = (EndSeconds - BeginSeconds) * 1000.0;
 
-        // Strict LIFO, but tolerate a mismatched name: a zone can legitimately be left on the stack
-        // if something threw/asserted its way out of the scope. Pop the innermost match, and if
-        // there is none, keep the stack as it is rather than corrupting it.
+ // Strict LIFO, but tolerate a mismatched name: a zone can legitimately be left on the stack
+ // if something threw/asserted its way out of the scope. Pop the innermost match, and if
+ // there is none, keep the stack as it is rather than corrupting it.
         const int32 Live = FindLive(Zone);
         int32 Depth = GWT.StackTop;
         if (Live != INDEX_NONE)
@@ -132,7 +132,7 @@ namespace WTTrace
             GWT.StackTop = Live;
         }
 
-        // Record the completed zone (ring buffer, oldest overwritten).
+ // Record the completed zone (ring buffer, oldest overwritten).
         FWTZoneEvent& E = GWT.Events[GWT.Head];
         E.Zone = Zone;
         E.Begin = BeginSeconds;
@@ -155,8 +155,8 @@ namespace WTTrace
             }
         }
 
-        // A fine zone that blows the budget on its own is also worth naming -- otherwise a hitch
-        // inside a coarse zone would only ever blame the coarse zone.
+ // A fine zone that blows the budget on its own is also worth naming -- otherwise a hitch
+ // inside a coarse zone would only ever blame the coarse zone.
         if (!bCoarse && ElapsedMs >= static_cast<double>(GWT.ThresholdMs))
         {
             WT_WARNF(TEXT("[wt-trace] ! fine zone %s took %.1f ms (budget %.0f ms)"),
@@ -183,7 +183,7 @@ namespace WTTrace
 
         WT_WARNF(TEXT("[wt-trace] ===== CHAIN DUMP (%s) ====="), Reason ? Reason : TEXT("manual"));
 
-        // 1) the live stack, outermost -> innermost, innermost marked as still running
+ // 1) the live stack, outermost -> innermost, innermost marked as still running
         if (GWT.StackTop > 0)
         {
             const double Stamp = FPlatformTime::Seconds();
@@ -213,7 +213,7 @@ namespace WTTrace
                      GWT.StackOverflow, WT_TRACE_DEPTH);
         }
 
-        // 2) the most recently completed zones, newest first
+ // 2) the most recently completed zones, newest first
         const int32 Rows = FMath::Min(GWT.Count, WT_TRACE_DUMP_ROWS);
         if (Rows > 0)
         {
@@ -227,9 +227,9 @@ namespace WTTrace
                     continue;
                 }
                 const double Ms = (E.End - E.Begin) * 1000.0;
-                // Deliberately no width/left-align format specifiers: UE_LOG's varargs formatter is
-                // its own parser and only `%s` / `%d` / `%f`-family specifiers are guaranteed. Pad
-                // the name by hand instead of betting the log line on `%-38s`.
+ // Deliberately no width/left-align format specifiers: UE_LOG's varargs formatter is
+ // its own parser and only `%s` / `%d` / `%f`-family specifiers are guaranteed. Pad
+ // the name by hand instead of betting the log line on `%-38s`.
                 FString Name(E.Zone ? E.Zone : TEXT("?"));
                 FString Padded = Name + FString::ChrN(FMath::Max(0, 38 - Name.Len()), TEXT(' '));
                 WT_WARNF(TEXT("[wt-trace]    d%d  %s  %8.2f ms"), E.Depth, *Padded, Ms);
@@ -264,8 +264,8 @@ namespace WTTrace
             {
                 if (!GWT.World.IsValid())
                 {
-                    // The world went away (back to the main menu / level change). Let the ticker
-                    // remove itself by returning false; do NOT call RemoveTicker from inside.
+ // The world went away (back to the main menu / level change). Let the ticker
+ // remove itself by returning false; do NOT call RemoveTicker from inside.
                     GWT.Handle.Reset();
                     GWT.World.Reset();
                     return false;
@@ -305,8 +305,8 @@ namespace WTTrace
         {
             return;
         }
-        // The first frames after arming include whatever triggered the registration (world load),
-        // which is legitimately slow; do not blame a zone for it.
+ // The first frames after arming include whatever triggered the registration (world load),
+ // which is legitimately slow; do not blame a zone for it.
         if (Stamp - GWT.ArmedSeconds < WT_TRACE_WARMUP_SECONDS)
         {
             return;
@@ -316,7 +316,7 @@ namespace WTTrace
         {
             return;
         }
-        // Anti-flood: one dump per gap window.
+ // Anti-flood: one dump per gap window.
         if (Stamp - GWT.LastDumpSeconds < WT_TRACE_MIN_DUMP_GAP_SECONDS)
         {
             return;

@@ -14,7 +14,7 @@
  *
  * Satisfactory 1.0 marks the base class abstract (UCLASS(Blueprintable, abstract)), so it
  * cannot be instantiated with NewObject directly — doing so tripped the
- *   "Creating an instance of an abstract class is not allowed!"
+ * "Creating an instance of an abstract class is not allowed!"
  * assert at world-load. This thin subclass inherits AreDependenciesMet() plus the
  * mSchematics / mRequireAllSchematicsToBePurchased members, giving us an instantiable
  * type to author the per-level "previous level must be purchased" dependency chain.
@@ -25,20 +25,20 @@ class REMOTE_FACTORY_API UWT_SchematicPurchasedDep : public UFGSchematicPurchase
     GENERATED_BODY()
 
 public:
-    /** 从**本类之外**（研究树类等）配置依赖清单。
-     *  ★为什么需要它：`mSchematics` / `mRequireAllSchematicsToBePurchased` 是基类的
-     *  **protected** 成员，外部类访问需要 AccessTransformer 友谊；目前只给
-     *  `UWTUpgradeResearchBase` 开过（见 Config/AccessTransformers.ini）。
-     *  研究树那边要复用同一个依赖类型，因此在这里开一个 public 入口，避免再加一条友谊
-     *  （友谊不继承、每加一次都要重新烤模块）。
-     *  派生类成员函数访问继承来的 protected 成员是合法的，故实现就放在本类里。 */
+ /** 从**本类之外**（研究树类等）配置依赖清单。
+ * 为什么需要它：`mSchematics` / `mRequireAllSchematicsToBePurchased` 是基类的
+ * **protected** 成员，外部类访问需要 AccessTransformer 友谊；目前只给
+ * `UWTUpgradeResearchBase` 开过（见 Config/AccessTransformers.ini）。
+ * 研究树那边要复用同一个依赖类型，因此在这里开一个 public 入口，避免再加一条友谊
+ * （友谊不继承、每加一次都要重新烤模块）。
+ * 派生类成员函数访问继承来的 protected 成员是合法的，故实现就放在本类里。 */
     void WT_Configure(const TArray<TSubclassOf<UFGSchematic>>& InSchematics, bool bRequireAll);
 };
 
 /**
- * Concrete (non-abstract) subclass of UFGSchematicNotPurchasedDependency —— 末段「Lv17 二选一」用。
+ * Concrete (non-abstract) subclass of UFGSchematicNotPurchasedDependency —— 末段Lv17 二选一用。
  *
- * ★2026-10-07 核实：`UFGSchematicNotPurchasedDependency` **不是**独立头文件，它定义在
+ * 核实：`UFGSchematicNotPurchasedDependency` **不是**独立头文件，它定义在
  * `AvailabilityDependencies/FGSchematicPurchasedDependency.h` 里，且**继承自**
  * `UFGSchematicPurchasedDependency`（同样是 UCLASS(Blueprintable, abstract)）——
  * 所以 `mSchematics` / `mRequireAllSchematicsToBePurchased` 都是白送的。
@@ -53,22 +53,22 @@ class REMOTE_FACTORY_API UWT_SchematicNotPurchasedDep : public UFGSchematicNotPu
 };
 
 /**
- * ★2026-11-05 「非空但恒为真」的可用性依赖 —— **研究树解锁**专用。
+ * 非空但恒为真的可用性依赖 —— **研究树解锁**专用。
  *
- * 为什么必须存在这个类（两条实测结论把路都堵死了，只剩中间这条）：
- *   ① `mUnlockDependencies` **不能为空**：原版 `BPW_MAMTree_ListButtonInfo:SetContent`
- *      第一行就是 `GetUnlockDependencies()[0]`，数组空 ⇒ 蓝图抛异常、函数中断 ⇒
- *      研究树按钮只剩空壳，且顺带打出 `FGSchematic::GetType: class was nullpeter`。
- *   ② 也不能挂「玩家必须已购某张卡」（我们上一版挂 T1 里程碑）：没买卡的存档整棵树
- *      被判为 Locked ⇒ 图区全灰、什么都点不了。
- *      节点自身的入口门禁是**另一套**（`UFGSchematic::mSchematicDependencies`），
- *      该拦的地方照拦，用不着让整棵树背这个锅。
- * ⇒ 需要一个「非空、但永远成立」的依赖对象。
+ * 为什么必须存在这个类（两条结论把路都堵死了，只剩中间这条）：
+ * ① `mUnlockDependencies` **不能为空**：原版 `BPW_MAMTree_ListButtonInfo:SetContent`
+ * 第一行就是 `GetUnlockDependencies()[0]`，数组空 ⇒ 蓝图抛异常、函数中断 ⇒
+ * 研究树按钮只剩空壳，且顺带打出 `FGSchematic::GetType: class was nullpeter`。
+ * ② 也不能挂玩家必须已购某张卡（我们上一版挂 T1 里程碑）：没买卡的存档整棵树
+ * 被判为 Locked ⇒ 图区全灰、什么都点不了。
+ * 节点自身的入口门禁是**另一套**（`UFGSchematic::mSchematicDependencies`），
+ * 该拦的地方照拦，用不着让整棵树背这个锅。
+ * ⇒ 需要一个非空、但永远成立的依赖对象。
  *
  * 为什么不能直接 NewObject<UFGAvailabilityDependency>：
- *   基类是 `UCLASS(DefaultToInstanced, abstract, editinlinenew, ...)`，abstract ⇒
- *   NewObject 会触发 "Creating an instance of an abstract class is not allowed!" 断言
- *   （本项目在 `UFGSchematicPurchasedDependency` 上已踩过一次，见上面注释）。
+ * 基类是 `UCLASS(DefaultToInstanced, abstract, editinlinenew, ...)`，abstract ⇒
+ * NewObject 会触发 "Creating an instance of an abstract class is not allowed!" 断言
+ * （本项目在 `UFGSchematicPurchasedDependency` 上已踩过一次，见上面注释）。
  *
  * 三个虚函数全部显式返回 true：基类注释虽写着 "Base implementations ... default to
  * 'true'"，但真正跑在游戏里的实现不归我们控制，显式覆写才不依赖别人的默认值。
@@ -94,9 +94,9 @@ public:
 UENUM()
 enum class EWTUpgradeTrack : uint8
 {
-    Storage,       // 超大容量仓库  (grid)
-    PowerStorage,  // 储能单元      (MWh + charge rate)
-    Accelerator,   // 产能加速器    (production boost)
+    Storage,       // 超大容量仓库 (grid)
+    PowerStorage,  // 储能单元 (MWh + charge rate)
+    Accelerator,   // 产能加速器 (production boost)
 };
 
 /** Hard cap chosen with the user: 20 levels per track is "deep enough, never feels walled". */
@@ -109,13 +109,13 @@ constexpr int32 WT_Stage4MaxLevel = 16;
 constexpr int32 WT_FinalMinLevel = 17;
 
 /**
- * ★2026-10-07 末段路线（用户定案：「17 级使用了能量碎片研究，则剩余都需要消耗能量碎片，反之一样」）。
+ * 末段路线17 级使用了能量碎片研究，则剩余都需要消耗能量碎片，反之一样）。
  * 按设计表：末段仅 2 条互斥路线（常规 / 碎片），玩家在 Lv17 二选一。
  *
  * Lv1~Lv16 每级只属于一条轨，Route 恒为 None；
- * Lv17~Lv20 三轨合并成「最终强化」节点，玩家在 Lv17 二选一：
- *   Plain = 常规路线（不消耗碎片，走原曲线）
- *   Boost = 碎片路线（每级额外消耗强化能量碎片，效果 x1.5 外推）
+ * Lv17~Lv20 三轨合并成最终强化节点，玩家在 Lv17 二选一：
+ * Plain = 常规路线（不消耗碎片，走原曲线）
+ * Boost = 碎片路线（每级额外消耗强化能量碎片，效果 x1.5 外推）
  * 两条路线在 MAM 树里各占一个方块、**并列可见**；Lv17 互相锁定，
  * 买了任一条另一条整段永久失效（Lv18~20 各自只依赖本路线上一级）。
  */
@@ -142,7 +142,7 @@ struct FWTSchematicPrereq
 {
     FString         Label;
     TArray<UClass*> Classes;
-    /** true = 列表内**全部**已购才算达成；false = **任一**已购即可（末段入口那种 OR 门禁）。 */
+ /** true = 列表内**全部**已购才算达成；false = **任一**已购即可（末段入口那种 OR 门禁）。 */
     bool            bRequireAll = true;
 };
 
@@ -153,39 +153,39 @@ class REMOTE_FACTORY_API UWTUpgradeResearchBase : public UFGSchematic
 public:
     UWTUpgradeResearchBase();
 
-    /**
-     * Configure this schematic as a research node.
-     *
-     * @param Track  Lv1~16 = 所属轨；Lv17~20 无意义（传 Storage，显示名走 Route）
-     * @param Level  全局等级 1~20
-     * @param Route  Lv1~16 传 None；Lv17~20 传 Plain / Boost
-     */
+ /**
+ * Configure this schematic as a research node.
+ *
+ * @param Track Lv1~16 = 所属轨；Lv17~20 无意义（传 Storage，显示名走 Route）
+ * @param Level 全局等级 1~20
+ * @param Route Lv1~16 传 None；Lv17~20 传 Plain / Boost
+ */
     void Apply(EWTUpgradeTrack Track, int32 Level, EWTFinalRoute Route = EWTFinalRoute::None);
 
-    /**
-     * ★2026-11-05 用户要求：「前置条件要写出来，已达成也要标注（已达成）」。
-     *
-     * 难点：`Apply()` 在 CDO 构造期跑，那时**没有存档、没有玩家**，算不出哪条已达成。
-     * 所以 Apply 只登记「基础描述 + 前置条件清单」，真实达成状态由世界侧周期刷新
-     * （与方块推进共用一个 1s 定时器，见 `WT_AdvanceResearchBlocks`）。
-     */
+ /**
+ * ：前置条件要写出来，已达成也要标注（已达成）。
+ *
+ * 难点：`Apply()` 在 CDO 构造期跑，那时**没有存档、没有玩家**，算不出哪条已达成。
+ * 所以 Apply 只登记基础描述 + 前置条件清单，真实达成状态由世界侧周期刷新
+ * （与方块推进共用一个 1s 定时器，见 `WT_AdvanceResearchBlocks`）。
+ */
     static void WT_RegisterPrereqText(UClass* SchematicClass, const FString& BaseDesc,
                                       const TArray<FWTSchematicPrereq>& Prereqs);
 
-    /** 按当前已购状态重写所有节点的 `mDescription`（幂等：内容没变就不写）。 */
+ /** 按当前已购状态重写所有节点的 `mDescription`（幂等：内容没变就不写）。 */
     static void WT_RefreshPrereqText(class AFGSchematicManager* SM);
 
 private:
-    // ★0.2.47 运行时 unlock 实例（UPROPERTY ⇒ GC 追踪、CDO 持有、跨世界复用）。
-    //   Apply 每次世界加载重跑一次：复用同一实例 = 不泄漏、mUnlocks 重建后不重复。
-    //   （[0]/[1] 的配方/文字行是每次 NewObject + AddToRoot，每次 Apply 泄漏一个钉死对象 ——
-    //     既有行为本轮不动；新增的两处用成员持有，走 GC 正道。）
+ // 运行时 unlock 实例（UPROPERTY ⇒ GC 追踪、CDO 持有、跨世界复用）。
+ // Apply 每次世界加载重跑一次：复用同一实例 = 不泄漏、mUnlocks 重建后不重复。
+ // （[0]/[1] 的配方/文字行是每次 NewObject + AddToRoot，每次 Apply 泄漏一个钉死对象 ——
+ // 既有行为本轮不动；新增的两处用成员持有，走 GC 正道。）
 
-    /** 云端配额 unlock（容量轨 Lv1~16 + 末段两条路线；实例可能是原版 BP 类，故按基类存）。 */
+ /** 云端配额 unlock（容量轨 Lv1~16 + 末段两条路线；实例可能是原版 BP 类，故按基类存）。 */
     UPROPERTY(Transient)
     TObjectPtr<class UFGUnlock> mQuotaUnlock;
 
-    /** 碎片补偿发货 unlock（产能轨 Lv1~16，§6.6 逐级表）。 */
+ /** 碎片补偿发货 unlock（产能轨 Lv1~16，§6.6 逐级表）。 */
     UPROPERTY(Transient)
     TObjectPtr<class UWTUnlockGiveItemShard> mGrantUnlock;
 };
@@ -203,11 +203,11 @@ private:
 
 // Defines the constructor body for one generated research class.
 //
-// ★ CRITICAL: the constructor MUST stay content-free. Apply() loads game assets
+// CRITICAL: the constructor MUST stay content-free. Apply() loads game assets
 // (StaticLoadClass) and creates subobjects (NewObject) — both are ILLEGAL inside a
 // UObject/CDO constructor and trigger the fatal
-//   "NewObject with same name can't be used to create default subobjects
-//    (Inside of UObject derived class constructor)"
+// "NewObject with same name can't be used to create default subobjects
+// (Inside of UObject derived class constructor)"
 // The (Track, Level) data is applied later, once per CDO, by WT_ConfigureAllResearch()
 // which runs at the GWM CONSTRUCTION phase (content mounted, non-constructor context).
 // This mirrors the milestone pattern (URemote_FactoryMilestone::InstallCostCategoryAndUnlock
@@ -636,11 +636,11 @@ int32 WT_StageForLevel(int32 Level);
 int32 WT_GetTrackLevel(UWorld* World, EWTUpgradeTrack Track);
 
 /**
- * ★2026-11-07 本轨「是否真的研究过至少一级」。
- * 用途：区分「未研究」与「真的 Lv1」—— `WT_GetTrackLevel` 在什么都没研究时会兜底返回 1
- * （注释写的是「建筑本来也不会存在」），但建筑其实可能已由里程碑解锁（如超级蓄电池由 T3
+ * 本轨是否真的研究过至少一级。
+ * 用途：区分未研究与真的 Lv1—— `WT_GetTrackLevel` 在什么都没研究时会兜底返回 1
+ * （注释写的是建筑本来也不会存在），但建筑其实可能已由里程碑解锁（如超级蓄电池由 T3
  * 里程碑发配方）。此时若直接用 L=1 去乘 WT_TrackScale（Level<1 会钳成 1 ⇒ 1.25×），
- * 未研究电池就会被算成 1600×1.25=2000，面板显示「研究前依旧 2000」。
+ * 未研究电池就会被算成 1600×1.25=2000，面板显示研究前依旧 2000。
  * 本函数只查存档里有没有该轨任意一级（含末段任一路线）被买过，**不兜底**。
  */
 bool WT_IsTrackResearched(UWorld* World, EWTUpgradeTrack Track);
@@ -654,12 +654,15 @@ EWTFinalRoute WT_GetFinalRoute(UWorld* World);
  */
 float WT_TrackScale(EWTUpgradeTrack Track, int32 Level, EWTFinalRoute Route = EWTFinalRoute::None);
 
-/** ★2026-11-07 充电速率定案：储能单元（超级电池）的「最大充电功率上限」（mPowerInputCapacity）。
- *  不再随等级 ×1.25 暴涨（Lv20≈34.7GW 任何电网都供不上，标称速率成摆设），改为按里程碑档位固定上限：
- *  Lv1~4 -> 200、Lv5~8 -> 500、Lv9~12 -> 1000、Lv13~16 -> 2500、Lv17~20 -> 5000 MW。
- *  该上限是吸收电网盈余电力的软上限，不影响放电；余电不足时自动慢充、不跳闸。
- *  建筑本体 ApplyResearchedCapacity 与奖励区文案共用本函数，保证「文案写的 = 实际给的」。 */
+/** 充电速率：储能单元（超级电池）的最大充电功率上限（mPowerInputCapacity）。
+ * 不再随等级 ×1.25 暴涨（Lv20≈34.7GW 任何电网都供不上，标称速率成摆设），改为固定档位上限：
+ * 阶段0 -> 200、阶段1 -> 500、阶段2 -> 1000、阶段3 -> 2500、阶段4 -> 5000 MW。
+ * 该上限是吸收电网盈余电力的软上限，不影响放电；余电不足时自动慢充、不跳闸。 */
 float WT_PowerStorageChargeCapMW(int32 Level);
+
+/** 建筑实际生效的充电上限：跟随太空电梯解锁进度的最高档（当前阶段 index 0~4）。
+ * 建筑 ApplyResearchedCapacity 用本函数；CDO 建树期文案无 World，用 Level 版做档位说明。 */
+float WT_PowerStorageChargeCapMWByPhase(UWorld* World);
 
 /** 百位四舍五入取整：个位十位归零，十位≥5 进百位。用于电池储电量等展示/实际量统一取整。 */
 static inline int32 WT_RoundToHundred(int32 V)
@@ -670,18 +673,18 @@ static inline int32 WT_RoundToHundred(int32 V)
     return bNeg ? -R : R;
 }
 
-/** 电池（储能单元）储电量 MWh（已按百位取整），作为「奖励名 / 奖励描述 / 建筑实际加成」的唯一数据源，
- *  保证三者完全一致（名字 = 实际）。非末段 Route 恒为 None；末段路线由调用方传入。
- *  ★2026-11-08 用户定案：电池研究所有数量按百位四舍五入取整。 */
+/** 电池（储能单元）储电量 MWh（已按百位取整），作为奖励名 / 奖励描述 / 建筑实际加成的唯一数据源，
+ * 保证三者完全一致（名字 = 实际）。非末段 Route 恒为 None；末段路线由调用方传入。
+ * ：电池研究所有数量按百位四舍五入取整。 */
 int32 WT_PowerStorageMWh(int32 Level, EWTFinalRoute Route = EWTFinalRoute::None);
 
 /** Accelerator production boost (clamped) at a given level, route-aware（同上）。 */
 float WT_AcceleratorBoostAtLevel(int32 Level, EWTFinalRoute Route = EWTFinalRoute::None);
 
-// ★2026-11-07 强化碎片补偿：登记「schematic 类 → 当级发放量」（Apply 时调用），
-// 以及「研究完成时显式发放到玩家背包」（刷新钩子调用，幂等去重）。
+// 强化碎片补偿：登记schematic 类 → 当级发放量（Apply 时调用），
+// 以及研究完成时显式发放到玩家背包（刷新钩子调用，幂等去重）。
 // 替代 MAM 下不生效的 UFGUnlockGiveItem（它只是容器，研究系统不读它发物品）。
 void WT_RegisterShardGrant(UClass* SchematicClass, int32 Amount);
 // JustCompleted 为本次刚研究完的 schematic（可空）：对它直接发放、跳过 IsSchematicPurchased 判定，
-// 避免「本级购买未提交 → 补偿错位到下一级才发」的 LV1 漏发问题。
+// 避免本级购买未提交 → 补偿错位到下一级才发的 LV1 漏发问题。
 void WT_GivePendingShardCompensation(UWorld* W, UClass* JustCompleted = nullptr);
