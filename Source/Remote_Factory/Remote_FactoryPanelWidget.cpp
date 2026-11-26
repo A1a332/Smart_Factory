@@ -1130,8 +1130,10 @@ bool WT_IsTerminalPanelOpen()
  // 要等 GC（半分钟）才失效 ⇒ 仓储面板跟着拖半分钟。
  // 正解：双判据 = 实例有效 && 仍在视口 && Visible，任一条不满足立刻算"关"。
     URemote_FactoryPanelWidget* P = GOpenTerminalPanel.Get();
-    if (!P || !P->IsInViewport()) { return false; }
-    return P->IsVisible();
+    const bool bHas   = !!P;
+    const bool bInVp  = bHas ? P->IsInViewport() : false;
+    const bool bVis   = bInVp ? P->IsVisible() : false;
+    return bHas && bInVp && bVis;
 }
 const void* WT_GetOpenTerminalPanel()
 {

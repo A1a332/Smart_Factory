@@ -1056,6 +1056,8 @@ bool URemote_FactoryWarehousePanel::TickRefresh(float DeltaSeconds)
  // 扫描视口 widget 不可靠：日志 termLike=1→4 递增说明关闭后的终端 widget 残留为 Visible，
  // 导致扫描永远命中 ⇒ 面板关不上。静态弱指针才是"当前活跃面板"的准确真相。
         UWorld* SW = GetWorld();
+ // ★2026-11-26 恢复用户原设计：仓储面板挂终端面板旁，显隐只认终端面板。
+ // 之前误加的背包入口已撤回。
         const bool bTermOpen = WT_IsTerminalPanelOpen();
         bInventoryOpen = bTermOpen && !bBigUIBlocked;
  // ★诊断（限流 5s）：面板死活不出现时，一眼看出扫描到底命中没、bBigUIBlocked 挡没挡。
@@ -1961,16 +1963,12 @@ void URemote_FactoryWarehousePanel::TickFollow(float DeltaSeconds)
 // TickRefresh 那边也有冻结兜底，两处都要有 —— 只冻轮询挡不住这条同步回调。
 void URemote_FactoryWarehousePanel::OnInventoryToggled(bool bIsOpen)
 {
- // ★2026-11-23 改挂终端面板：物品栏开关与仓储面板显隐**彻底解耦**。
- // 旧版这里直接写 bInventoryOpen/bWantClose/bUserClosed 驱动显隐，那是"挂物品栏"时代的逻辑；
- // 改挂终端后，显隐唯一真相 = WT_IsTerminalPanelOpen()（TickRefresh:1039 每帧读，NativeDestruct 立即清）。
- // 若这里还按物品栏写 bWantClose=true（关物品栏时），终端仍开着却会被 1122 行判关收掉 ⇒ 读不到集装箱；
- // 反过来物品栏关了但终端开着，这里写 bInventoryOpen=false 也会和一帧后的 TickRefresh 打架。
- // ⇒ 终端模式下本回调只记诊断日志，绝不写任何显隐状态，关闭延迟也随之一并消失（无 0.6s 轮询防抖）。
+ // ★2026-11-26 恢复用户原设计：显隐只认终端面板，背包委托不参与（保持短路）。
+ // 仓储面板挂在终端面板旁，不跟背包走。
     WT_WARNF(TEXT("[warehouse-panel] OnInventoryToggled(terminal-mode): open=%d ignored for visibility."),
              bIsOpen ? 1 : 0);
     return;
-#if 0   // 以下为挂物品栏时代的旧逻辑，保留备查，终端模式不再执行
+#if 0   // 以下为旧的完整挂物品栏逻辑，保留备查（关键部分已在上面恢复）
     bInventoryOpen = bIsOpen;
  // 【第二十六次修】把委托结果记成**权威状态**（轮询将来只做兜底，见 TickRefresh）。
     bDelegateOpen = bIsOpen;

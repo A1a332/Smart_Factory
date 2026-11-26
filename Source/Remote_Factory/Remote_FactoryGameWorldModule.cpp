@@ -6564,3 +6564,66 @@ void URemote_FactoryGameWorldModule::DispatchLifecycleEvent(ELifecyclePhase Phas
     WT_WARNF(TEXT("[wt-reg] phase %d done."), static_cast<int32>(Phase));
 }
 
+
+// ===========================================================================
+// ★★11-26 晚 肥鱼方案：全解锁存档不会自动解锁 SF 研究树
+// 根因：WTUpg_* 是 MAM 研究节点(EST_MAM)，研究完写研究树、不进 SchematicManager
+// 的 purchased 列表；但节点 L2/L3/L4 的 WT_SchematicPurchasedDep 查的就是 purchased
+// ⇒ 全解锁存档里 49 个 WTUpg_* 一条都不在 purchased(435条原版)，依赖全 false。
+// 修法：反射把 WT_GetAllUpgradeResearch() 全部追加进 mPurchasedSchematics(幂等)，
+// 随后每秒 wt-refresh 会自动重跑 WT_AdvanceResearchBlocks 推进整棵树。
+// 只读/写反射，不动 AccessTransformers、不重烤模块。
+// ===========================================================================
+static FAutoConsoleCommand GFixPurchasedCmd(
+    TEXT("wt.FixPurchased"),
+    TEXT("Remote_Factory: add all WTUpg_* research schematics to SchematicManager purchased list (fix full-unlock saves where MAM tree never advances)."),
+    FConsoleCommandDelegate::CreateLambda([]()
+    {
+        UWorld* World = nullptr;
+        if (GEngine)
+        {
+            for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
+            {
+                if (UWorld* W = Ctx.World())
+                {
+                    if (W->WorldType == EWorldType::Game || W->WorldType == EWorldType::PIE)
+                    {
+                        World = W;
+                        break;
+                    }
+                }
+            }
+        }
+        AFGSchematicManager* SM = World ? AFGSchematicManager::Get(World) : nullptr;
+        if (!SM)
+        {
+            WT_WARNF(TEXT("[wt-fixpurchased] no game world / SchematicManager -- abort."));
+            return;
+        }
+        FArrayProperty* PP = FindFProperty<FArrayProperty>(SM->GetClass(), TEXT("mPurchasedSchematics"));
+        if (!PP)
+        {
+            WT_WARNF(TEXT("[wt-fixpurchased] mPurchasedSchematics property not found -- abort."));
+            return;
+        }
+        FScriptArrayHelper Arr(PP, PP->ContainerPtrToValuePtr<void>(SM));
+        TSet<TSubclassOf<UFGSchematic>> Have;
+        for (int32 k = 0; k < Arr.Num(); ++k)
+        {
+            TSubclassOf<UFGSchematic>* C = reinterpret_cast<TSubclassOf<UFGSchematic>*>(Arr.GetRawPtr(k));
+            if (C && *C) { Have.Add(*C); }
+        }
+        const int32 Before = Arr.Num();
+        int32 Added = 0;
+        for (TSubclassOf<UFGSchematic> C : WT_GetAllUpgradeResearch())
+        {
+            if (!C || Have.Contains(C)) { continue; }
+            Arr.AddValue();
+            *reinterpret_cast<TSubclassOf<UFGSchematic>*>(Arr.GetRawPtr(Arr.Num() - 1)) = C;
+            Have.Add(C);
+            ++Added;
+        }
+        WT_WARNF(TEXT("[wt-fixpurchased] purchased %d -> %d (added %d WTUpg_*); tree will advance on next wt-refresh tick."),
+                 Before, Arr.Num(), Added);
+    })
+);

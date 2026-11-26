@@ -1462,8 +1462,53 @@ static void WT_RebuildMergedTree(UWorld* World)
 }
 
 /** 强校验 + 损坏即重建（对外，供 IsTreeFullyResearched 钩子调用）。 */
+// ★★11-26 晚 研究树从代码层自动修（肥鱼方案）
+// 根因：WTUpg_* 是 MAM 研究节点(EST_MAM)，研究完写研究树、不进 SchematicManager 的
+// purchased 列表；但 L2/L3/L4 的 WT_SchematicPurchasedDep 查的就是 purchased ⇒
+// 全解锁存档里 49 个 WTUpg_* 一条都不在 purchased ⇒ 依赖全 false ⇒ 树不推进。
+// 修法：把 WT_GetAllUpgradeResearch() 全部补进 mPurchasedSchematics（幂等）。
+// 挂在 WT_ValidateAndRepairTree 开头（每秒自愈 ticker 已调用），读档后一秒内自动完成。
+// 反射读写 protected 字段，不动 AccessTransformers、不重烤模块。
+static void WT_EnsureUpgradeSchematicsPurchased(UWorld* World)
+{
+    AFGSchematicManager* SM = World ? AFGSchematicManager::Get(World) : nullptr;
+    if (!SM)
+    {
+        return;
+    }
+    FArrayProperty* PP = FindFProperty<FArrayProperty>(SM->GetClass(), TEXT("mPurchasedSchematics"));
+    if (!PP)
+    {
+        return;
+    }
+    FScriptArrayHelper Arr(PP, PP->ContainerPtrToValuePtr<void>(SM));
+    TSet<TSubclassOf<UFGSchematic>> Have;
+    for (int32 k = 0; k < Arr.Num(); ++k)
+    {
+        TSubclassOf<UFGSchematic>* C = reinterpret_cast<TSubclassOf<UFGSchematic>*>(Arr.GetRawPtr(k));
+        if (C && *C) { Have.Add(*C); }
+    }
+    int32 Added = 0;
+    for (TSubclassOf<UFGSchematic> C : WT_GetAllUpgradeResearch())
+    {
+        if (!C || Have.Contains(C)) { continue; }
+        Arr.AddValue();
+        *reinterpret_cast<TSubclassOf<UFGSchematic>*>(Arr.GetRawPtr(Arr.Num() - 1)) = C;
+        Have.Add(C);
+        ++Added;
+    }
+    if (Added > 0)
+    {
+        WT_WARNF(TEXT("[wt-autopurchase] added %d WTUpg_* schematics to purchased (total %d) -> tree will advance."),
+                 Added, Arr.Num());
+    }
+}
+
 void WT_ValidateAndRepairTree(UWorld* World)
 {
+ // ★★自动补 purchased：必须在树推进/依赖判定之前跑，否则首帧依赖仍全 false。
+    WT_EnsureUpgradeSchematicsPurchased(World);
+
  // 第一道闸门：廉价存活校验（悬空/已释放节点，IsValidLowLevelFast 拦得住）。
     bool bCorrupt = WT_TreeIsCorrupt();
  // 第二道闸门：节点都"活着"但仍可能存在"mNodeDataStruct 字段损坏"的节点

@@ -4325,10 +4325,17 @@ void AWTUpgradeCloudFluidUploader::BeginPlay()
  // 这里重挂我们的原生只读状态面板兜底（构造函数里那次可能被覆盖）。
     WT_UseNativeInteractPanel(this, UWTFluidStatusPanelWidget::StaticClass());
 
- // 端口方向标志：固态两站靠原版传送带口自带箭头，液体站是自建圆口（无方向提示），
- // 玩家反馈"看不见输入/输出口"。这里补一个可见箭头：上传=指向机身内=吸入。
-    WT_AddPortDirectionArrow(this, WT_FLUID_PORT_LOC, WT_VANILLA_PORT_ROT.Vector(),
-                             /*bFlowOutward=*/false);
+ // 端口方向标志：★2026-11-26 晚 用户实测"液体站现在能输入输出，唯一问题就是这个光幕箭头"——
+ // 用 Buildgun/Arrow 网格 + 发光材质做的箭头在圆口里显示成突兀的粉色竖条/方块，功能正常但观感差。
+ // 默认关闭（不改函数体、不删代码），想恢复把下面常量改 true 重编即可。
+    {
+        constexpr bool bPortArrowEnabled = false;
+        if (bPortArrowEnabled)
+        {
+            WT_AddPortDirectionArrow(this, WT_FLUID_PORT_LOC, WT_VANILLA_PORT_ROT.Vector(),
+                                     /*bFlowOutward=*/false);
+        }
+    }
 
     WT_LOGF(TEXT("[upgrade] fluid uploader '%s' online."), *GetName());
 }
@@ -4617,9 +4624,15 @@ void AWTUpgradeCloudFluidDownloader::BeginPlay()
  // mIsUseable + mInteractWidgetSoftClass 在任何父类初始化之后都生效（构造函数里的那次可能被覆盖）。
     WT_UseNativeInteractPanel(this, UWTFluidSelectPanelWidget::StaticClass());
 
- // 端口方向标志：同上传站，自建圆口补可见箭头：下载=指向管网外=排出。
-    WT_AddPortDirectionArrow(this, WT_FLUID_PORT_LOC, WT_VANILLA_PORT_ROT.Vector(),
-                             /*bFlowOutward=*/true);
+ // 端口方向标志：默认关闭（见上传站说明，想恢复把常量改 true 重编）。
+    {
+        constexpr bool bPortArrowEnabledDl = false;
+        if (bPortArrowEnabledDl)
+        {
+            WT_AddPortDirectionArrow(this, WT_FLUID_PORT_LOC, WT_VANILLA_PORT_ROT.Vector(),
+                                     /*bFlowOutward=*/true);
+        }
+    }
 
     WT_LOGF(TEXT("[upgrade] fluid downloader '%s' online (selected=%s)."),
             *GetName(),

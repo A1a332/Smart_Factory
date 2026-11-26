@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 // ---------------------------------------------------------------------------------------------
 // Single source of truth for the in-game banner version. Mirrors Remote_Factory.uplugin
@@ -6,4 +6,4 @@
 // WirelessPower : the startup banner must never drift from the packaged version).
 // ---------------------------------------------------------------------------------------------
 
-#define REMOTE_FACTORY_VERSION_TEXT TEXT("1.1.0")
+#define REMOTE_FACTORY_VERSION_TEXT TEXT("1.1.1")
