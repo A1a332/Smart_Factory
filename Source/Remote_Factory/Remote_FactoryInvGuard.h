@@ -67,21 +67,30 @@ static int32 WT_InvAlive(const UFGInventoryComponent* Inv)
 // 一律走这里：整个解引用链包进 SEH，任何 AV 判空串/空FName，绝不让游戏崩。
 // 返回：0=拿到名字，非0=失败（AV/空类）。输出严格保持平凡类型以避开 C2712。
 // ===========================================================================
-static int32 WT_SafeOuterName(const UClass* Cls, FString& OutName)
+// ★11-28 11:28 修 C2712：SEH(__try)不能出现在"有非平凡局部变量/引用参数"的函数里。
+//   把 __try 抽到这个只传指针、只返回指针的平凡函数（OutSafeOuter 输出平凡指针）。
+static int32 WT_SafeOuterPtr(const UClass* Cls, UObject*& OutSafeOuter)
 {
-    OutName.Empty();
-    if (!Cls) { return 1; }
- // __try 内只做平凡操作（取指针+判活），FString 赋值放外面避开 C2712。
-    UObject* SafeOuter = nullptr;
+    OutSafeOuter = nullptr;
     __try
     {
         UObject* Outer = Cls->GetOutermost();
-        if (Outer && Outer->IsValidLowLevelFast()) { SafeOuter = Outer; }
+        if (Outer && Outer->IsValidLowLevelFast()) { OutSafeOuter = Outer; }
     }
     __except (GetExceptionCode() == WT_AV_CODE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
     {
         return -1;
     }
+    return 0;
+}
+
+static int32 WT_SafeOuterName(const UClass* Cls, FString& OutName)
+{
+    OutName.Empty();
+    if (!Cls) { return 1; }
+    UObject* SafeOuter = nullptr;
+    const int32 SEHResult = WT_SafeOuterPtr(Cls, SafeOuter);
+    if (SEHResult != 0) { return SEHResult; }
     if (!SafeOuter) { return 2; }
  // Outer 已通过 IsValidLowLevelFast，GetName 读自身头部字段安全（崩根在 GetOutermost）。
     OutName = SafeOuter->GetName();
@@ -101,18 +110,13 @@ static int32 WT_SafeOuterFName(const UClass* Cls, FName& OutName)
 {
     OutName = NAME_None;
     if (!Cls) { return 1; }
-    __try
-    {
-        UObject* Outer = Cls->GetOutermost();
-        if (!Outer || !Outer->IsValidLowLevelFast()) { return 2; }
-        OutName = Outer->GetFName();
-        return 0;
-    }
-    __except (GetExceptionCode() == WT_AV_CODE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
-    {
-        OutName = NAME_None;
-        return -1;
-    }
+    // ★11-28 11:29 同 C2712 修复：SEH 只走 WT_SafeOuterPtr（纯指针），FName 赋值放外面。
+    UObject* SafeOuter = nullptr;
+    const int32 SEHResult = WT_SafeOuterPtr(Cls, SafeOuter);
+    if (SEHResult != 0) { OutName = NAME_None; return SEHResult; }
+    if (!SafeOuter) { return 2; }
+    OutName = SafeOuter->GetFName();
+    return 0;
 }
 
 // ===========================================================================
