@@ -3,6 +3,7 @@
 #include "Remote_FactoryLog.h"
 #include "Remote_FactoryRegistry.h"          // WT_FEATURE_MAM_RESEARCH（研究树上架总闸）
 #include "Remote_FactoryUpgradeResearch.h"   // EWTUpgradeTrack, 阶段/路线查询
+#include "Remote_FactoryUpgradeRegistry.h"   // UWTUpgradePowerShardDescriptor（收回时连碎片一起扣）
 #include "Remote_FactoryUpgrades.h"           // WT_RefreshResearchedUpgrades（研究完成即时刷新已放置升级建筑）
 #include "FGResearchManager.h"
 #include "AvailabilityDependencies/FGAvailabilityDependency.h"   // 探针：逐条依赖 AreDependenciesMet
@@ -11,10 +12,24 @@
 #include "Engine/World.h"         // AFGSchematicManager::Get(World) 需要完整类型
 #include "FGPlayerController.h"   // LV16/LV17 提示：GetGameUI()->ShowTextNotification 给玩家弹一行提示
 #include "UI/FGGameUI.h"         // UFGGameUI::ShowTextNotification(const FText&)
+#include "FGCharacterPlayer.h"   // 12-05 补扣研究成本：取玩家背包
+#include "FGInventoryComponent.h"// UFGInventoryComponent::Remove（SDK 空桩，必须 ProcessEvent）
+#include "Containers/Ticker.h"   // 12-05：读档瞬间玩家可能未就绪，0.5s 重试补扣
 #include "Engine/Engine.h"       // GEngine / FWorldContext（CDO 上 GetWorld() 为 null，必须绕道）
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"   // FindFProperty / FScriptArrayHelper（按名写节点属性）
+#include "UObject/UObjectIterator.h" // TObjectIterator（按 mTechTier 扫原版里程碑，判 HUB 进度）
+#include "Templates/Function.h"      // TFunction（研究记录元素 → Schematic 的统一读取器）
+#include "Misc/FileHelper.h"         // 欠账落盘：SaveArrayToFile / LoadFileToArray
+#include "Misc/Paths.h"              // FPaths::ProjectSavedDir（欠账文件目录）
+#include "HAL/FileManager.h"         // MakeDirectory / Delete
+#include "FGGameMode.h"              // AFGGameMode::GetSaveSessionName（欠账文件按存档绑定）
+#include "FGSaveSession.h"           // UFGSaveSession::GetSaveIdentifier（存档唯一 ID，首选键）
 #include <excpt.h>                // SEH：GetExceptionCode / EXCEPTION_ACCESS_VIOLATION（安全探测坏节点）
+
+ // 定义在 Remote_FactoryUpgradeResearch.cpp：Apply 期原版里程碑类未注册齐时登记的门禁，
+ // 由本文件的自愈 ticker 每轮补挂（幂等，挂完即零开销）。
+void WT_EnsureMilestoneGates();
 
 // ---------------------------------------------------------------------------
 // Resolve the research node UClass once.
@@ -96,6 +111,46 @@ static FProperty* WT_FindStructMember(UStruct* Scope, const TCHAR* BaseName)
         if (It->GetName().StartsWith(BaseName))
         {
             return *It;
+        }
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// 12-05 三轮：研究记录数组的元素 → 其中的 Schematic 类。
+//
+// 两种元素结构都要兼容（FGResearchManager.h 一手）：
+//   FResearchData（mCompletedResearch）
+//       TSubclassOf<UFGSchematic> Schematic;            ← 直接成员
+//   FResearchTime（mOngoingResearch / mSavedOngoingResearch）
+//       FResearchData ResearchData;                     ← 嵌一层
+//       float ResearchCompleteTimestamp;
+//
+// 早前两处都写死「元素里直接找 Schematic」，对 FResearchTime 恒找不到 ⇒
+//   ① 正在倒计时（已付费）的研究被误判成"白送" ⇒ 收回 + 补扣材料；
+//   ② 收回后 Purge 也删不掉记录 ⇒ 下一帧又变成"已付费" ⇒ 保留 ⇒ 来回抖动。
+// 统一走本读取器，两处口径一致。
+// ---------------------------------------------------------------------------
+using FWTResearchSchematicReader = TFunction<UClass* (void* ElemPtr)>;
+
+static FWTResearchSchematicReader WT_MakeResearchSchematicReader(FStructProperty* ElemSP)
+{
+    if (!ElemSP || !ElemSP->Struct)
+    {
+        return nullptr;
+    }
+    if (FClassProperty* CP = CastField<FClassProperty>(WT_FindStructMember(ElemSP->Struct, TEXT("Schematic"))))
+    {
+        return [CP](void* E) -> UClass* { return *CP->ContainerPtrToValuePtr<UClass*>(E); };
+    }
+    if (FStructProperty* DSP = CastField<FStructProperty>(WT_FindStructMember(ElemSP->Struct, TEXT("ResearchData"))))
+    {
+        if (FClassProperty* CP = CastField<FClassProperty>(WT_FindStructMember(DSP->Struct, TEXT("Schematic"))))
+        {
+            return [DSP, CP](void* E) -> UClass*
+            {
+                return *CP->ContainerPtrToValuePtr<UClass*>(DSP->ContainerPtrToValuePtr<void>(E));
+            };
         }
     }
     return nullptr;
@@ -1461,6 +1516,647 @@ static void WT_RebuildMergedTree(UWorld* World)
  // 下面的推进循环会基于"已购状态"把每个方块恢复到正确等级。
 }
 
+// ---------------------------------------------------------------------------
+// 12-05：撤销错误解锁时的「补扣研究成本」
+// 口径（用户定稿）：
+//   · 解锁**无条件收回**；能扣多少材料扣多少，背包没有/不够也照样收回
+//     （"没有材料的，就收回已解锁的研究"）；
+//   · 必须给玩家明确提示（中文通知 + 日志），不能静默扣。
+// 读档瞬间玩家 pawn 未必就绪 ⇒ FTSTicker 0.5s 重试，最多 40 次（20s）。
+// UFGInventoryComponent::Remove 在 SDK 里是空桩（FGInventoryComponent.cpp:69），
+// 直接调等于什么都没发生，必须 FindFunction + ProcessEvent 走游戏真实实现。
+// ---------------------------------------------------------------------------
+static TArray<FItemAmount>      GWT_ClawbackCost;
+static TWeakObjectPtr<UWorld>   GWT_ClawbackWorld;
+static FTSTicker::FDelegateHandle GWT_ClawbackHandle;
+static int32                    GWT_ClawbackTries = 0;
+static int32                    GWT_ClawbackRevoked = 0;
+
+// 欠账（背包不够时剩余部分）：每 3s 尝试自动偿还，直到清零。
+static TArray<FItemAmount>      GWT_Debt;
+static TWeakObjectPtr<UWorld>   GWT_DebtWorld;
+static FTSTicker::FDelegateHandle GWT_DebtHandle;
+// 这笔欠账**由哪些节点**产生（只含"白送被收回"的节点；超进度收回的不补扣，不在此列）。
+// 用途：玩家重新付费研究后，只抵对应节点的成本 —— 否则拿一个无关节点的成本去抵，
+// 会把欠账错误地抹掉一部分。
+static TSet<UClass*>            GWT_DebtSources;
+
+// ---------------------------------------------------------------------------
+// 12-05 根治：欠账落盘（关游戏不能赖账）
+//
+// 为什么不用 USaveGame：新增 UCLASS 必须重跑 UHT 生成 gen.cpp，本机 UBT 跑不了 UHT
+// （报 "VS 2022 x64 must be installed"）⇒ 新 UCLASS 必 LNK2019。原版 UFGSaveSession
+// 也只暴露存档 header / 元数据，没有 mod 数据扩展点。故自带二进制格式写在
+//   <ProjectSavedDir>/SmartFactory/Debt_<当前存档名>.sfdebt
+// 文件名绑定 AFGGameMode::GetSaveSessionName ⇒ 多存档各记各的，读别的档不会串。
+//
+// 格式：magic "SFDEBT1\0"(8B) | int32 Count | Count × { int32 PathLen, UTF8 path+'\0', int32 Amount }
+// ---------------------------------------------------------------------------
+static void WT_StopDebtTicker();                                          // 前向
+static void WT_StartDebtTicker(UWorld* World, const TArray<FItemAmount>& Debt);
+static void WT_BackfillShardDebt(UWorld* World, const FString& DebtPath);  // 前向（WT_LoadDebt 内调用）
+static void WT_NotifyPlayerMessage(UWorld* World, const FString& Msg);      // 前向（补账提示）
+
+static FString WT_DebtSessionName(UWorld* World)
+{
+    if (!World || World->GetNetMode() == NM_Client)
+    {
+        return FString();      // 客机不记（债务归属主机，避免各端各扣一份）
+    }
+    AFGGameMode* GM = Cast<AFGGameMode>(World->GetAuthGameMode());
+    if (!GM)
+    {
+        return FString();
+    }
+ // 首选**存档唯一 ID**（FSaveHeader::SaveIdentifier）：玩家改存档名也不丢关联，
+ //   不同存档之间绝不会串。注意 SDK 里 SetSaveSessionName/SetSessionName 都是空桩，
+ //   不代表运行时为空 —— 跑的是游戏本体实现；但 ID 这条链更稳，所以放第一位。
+    if (UFGSaveSession* SS = GM->GetSaveSession())
+    {
+        const FString Id = SS->GetSaveIdentifier();
+        if (!Id.IsEmpty())
+        {
+            return FString(TEXT("id_")) + Id;
+        }
+    }
+ // 兜底：存档名（新建游戏尚未落盘时 ID 为空）。两者都空 ⇒ 不落盘，下轮再试。
+    const FString Name = GM->GetSaveSessionName();
+    return Name.IsEmpty() ? FString() : (FString(TEXT("nm_")) + Name);
+}
+
+static FString WT_DebtSlotPath(UWorld* World)
+{
+    const FString Session = WT_DebtSessionName(World);
+    if (Session.IsEmpty())
+    {
+        return FString();      // 主菜单/客机/未命名档：不落盘，读档时重算
+    }
+    FString Safe = Session;
+    static const TCHAR BadChars[] = { TEXT('/'), TEXT('\\'), TEXT(':'), TEXT('*'), TEXT('?'),
+                                      TEXT('"'), TEXT('<'), TEXT('>'), TEXT('|'), 0 };
+    for (const TCHAR* P = BadChars; *P; ++P)
+    {
+        Safe.ReplaceCharInline(*P, TEXT('_'));
+    }
+    return FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("SmartFactory"),
+                           FString::Printf(TEXT("Debt_%s.sfdebt"), *Safe));
+}
+
+static void WT_SaveDebt(UWorld* World)
+{
+    const FString Path = WT_DebtSlotPath(World);
+    if (Path.IsEmpty())
+    {
+        return;
+    }
+    TArray<FItemAmount> Valid;
+    for (const FItemAmount& D : GWT_Debt)
+    {
+        if (D.ItemClass && D.Amount > 0)
+        {
+            Valid.Add(D);
+        }
+    }
+    if (Valid.Num() == 0)
+    {
+        GWT_DebtSources.Empty();                                // 还清即无来源
+        IFileManager::Get().Delete(*Path, false, true, true);   // 还清即删文件
+        return;
+    }
+
+    TArray<uint8> Buf;
+    Buf.Reserve(16 + Valid.Num() * 96);
+    static const uint8 Magic[8] = { 'S', 'F', 'D', 'E', 'B', 'T', '1', 0 };
+    Buf.Append(Magic, 8);
+    int32 Count = Valid.Num();
+    Buf.Append(reinterpret_cast<const uint8*>(&Count), sizeof(Count));
+    for (const FItemAmount& D : Valid)
+    {
+        const FString ClassPath = D.ItemClass->GetPathName();
+        const FTCHARToUTF8 U8(*ClassPath);
+        int32 Len = U8.Length() + 1;                       // 含结尾 0，读侧按 C 串取
+        Buf.Append(reinterpret_cast<const uint8*>(&Len), sizeof(Len));
+        Buf.Append(reinterpret_cast<const uint8*>(U8.Get()), Len - 1);
+        Buf.Add(0);
+        int32 Amt = D.Amount;
+        Buf.Append(reinterpret_cast<const uint8*>(&Amt), sizeof(Amt));
+    }
+ // 第二段：欠账来源节点（只用于"重新付费研究后精确冲抵"）。老版本文件没有这段，
+ // 读侧按"剩余长度不够就跳过"处理，向后兼容。
+    int32 SrcCount = 0;
+    for (UClass* S : GWT_DebtSources)
+    {
+        if (S) { ++SrcCount; }
+    }
+    Buf.Append(reinterpret_cast<const uint8*>(&SrcCount), sizeof(SrcCount));
+    for (UClass* S : GWT_DebtSources)
+    {
+        if (!S) { continue; }
+        const FString P = S->GetPathName();
+        const FTCHARToUTF8 U8(*P);
+        int32 Len = U8.Length() + 1;
+        Buf.Append(reinterpret_cast<const uint8*>(&Len), sizeof(Len));
+        Buf.Append(reinterpret_cast<const uint8*>(U8.Get()), Len - 1);
+        Buf.Add(0);
+    }
+    IFileManager::Get().MakeDirectory(*FPaths::GetPath(Path), true);
+    if (!FFileHelper::SaveArrayToFile(Buf, *Path))
+    {
+        WT_WARNF(TEXT("[wt-debt] failed to persist %d entries to %s"), Count, *Path);
+    }
+}
+
+static void WT_LoadDebt(UWorld* World)
+{
+    const FString Path = WT_DebtSlotPath(World);
+    if (Path.IsEmpty() || !FPaths::FileExists(Path))
+    {
+        return;
+    }
+    TArray<uint8> Buf;
+    if (!FFileHelper::LoadFileToArray(Buf, *Path) || Buf.Num() < 20)
+    {
+        return;
+    }
+    static const uint8 Magic[8] = { 'S', 'F', 'D', 'E', 'B', 'T', '1', 0 };
+    if (FMemory::Memcmp(Buf.GetData(), Magic, 8) != 0)
+    {
+        WT_WARNF(TEXT("[wt-debt] bad magic in %s; ignored."), *Path);
+        return;
+    }
+    int32 Off = 8;
+    int32 Count = 0;
+    FMemory::Memcpy(&Count, Buf.GetData() + Off, sizeof(Count));
+    Off += sizeof(Count);
+    if (Count <= 0 || Count > 4096)
+    {
+        return;
+    }
+
+    TArray<FItemAmount> Loaded;
+    for (int32 i = 0; i < Count && Off + 4 <= Buf.Num(); ++i)
+    {
+        int32 Len = 0;
+        FMemory::Memcpy(&Len, Buf.GetData() + Off, sizeof(Len));
+        Off += sizeof(Len);
+        if (Len <= 0 || Off + Len + 4 > Buf.Num())
+        {
+            break;
+        }
+        const ANSICHAR* Raw = reinterpret_cast<const ANSICHAR*>(Buf.GetData() + Off);
+        const FUTF8ToTCHAR Conv(Raw, Len - 1);
+        const FString ClassPath(Conv.Length(), Conv.Get());
+        Off += Len;
+        int32 Amt = 0;
+        FMemory::Memcpy(&Amt, Buf.GetData() + Off, sizeof(Amt));
+        Off += sizeof(Amt);
+        if (Amt <= 0)
+        {
+            continue;
+        }
+        UClass* Cls = LoadObject<UClass>(nullptr, *ClassPath);
+        if (Cls && Cls->IsChildOf(UFGItemDescriptor::StaticClass()))
+        {
+            Loaded.Add(FItemAmount(TSubclassOf<UFGItemDescriptor>(Cls), Amt));
+        }
+        else
+        {
+            WT_WARNF(TEXT("[wt-debt] persisted class not resolvable: %s"), *ClassPath);
+        }
+    }
+ // 第二段：欠账来源节点。老格式文件没有这一段（读到这里已到底），按"无来源"处理。
+    GWT_DebtSources.Empty();
+    if (Off + 4 <= Buf.Num())
+    {
+        int32 SrcCount = 0;
+        FMemory::Memcpy(&SrcCount, Buf.GetData() + Off, sizeof(SrcCount));
+        Off += sizeof(SrcCount);
+        for (int32 i = 0; i < SrcCount && SrcCount <= 4096 && Off + 4 <= Buf.Num(); ++i)
+        {
+            int32 Len = 0;
+            FMemory::Memcpy(&Len, Buf.GetData() + Off, sizeof(Len));
+            Off += sizeof(Len);
+            if (Len <= 0 || Off + Len > Buf.Num())
+            {
+                break;
+            }
+            const ANSICHAR* Raw = reinterpret_cast<const ANSICHAR*>(Buf.GetData() + Off);
+            const FUTF8ToTCHAR Conv(Raw, Len - 1);
+            const FString P(Conv.Length(), Conv.Get());
+            Off += Len;
+            if (UClass* C = LoadObject<UClass>(nullptr, *P))
+            {
+                GWT_DebtSources.Add(C);
+            }
+        }
+    }
+    if (Loaded.Num() > 0)
+    {
+        WT_StartDebtTicker(World, Loaded);
+    }
+    // ★12-05：老档（1.1.3 产生的欠账）补算"研究补偿碎片"—— 必须在 StartDebtTicker 之后，
+    //   因为补账写的是 ticker 持有的 GWT_Debt。
+    WT_BackfillShardDebt(World, Path);
+}
+
+/**
+ * ★12-05 补账：1.1.3 的收回只扣了"研究材料"，没收回研究完成时发到背包的强化能量碎片
+ * （用户实测：背包里的碎片还在）。这类老档的欠账文件里已记着 56 个被收回节点，
+ * 按登记额把碎片补算一次并入欠账（背包够就从背包扣，不够记负继续偿还）。
+ *
+ * 幂等：同目录写一个 `<debt>.shardok` 空标记，存在即永不重复补。
+ * 补完还给玩家时才删欠账主文件，标记继续留着 —— 之后的新收回由 1.1.4 自己的
+ * 碎片回收链处理，不再走补账路径。
+ */
+static void WT_BackfillShardDebt(UWorld* World, const FString& DebtPath)
+{
+    if (GWT_DebtSources.Num() == 0)
+    {
+        return;
+    }
+    const FString FlagPath = DebtPath + TEXT(".shardok");
+    if (FPaths::FileExists(FlagPath))
+    {
+        return;
+    }
+
+    int32 ShardTotal = 0;
+    for (UClass* SrcCls : GWT_DebtSources)
+    {
+        ShardTotal += WT_GetShardGrantFor(SrcCls);
+    }
+    if (ShardTotal > 0)
+    {
+        const TSubclassOf<UFGItemDescriptor> ShardClass(UWTUpgradePowerShardDescriptor::StaticClass());
+        FItemAmount* FoundShard = GWT_Debt.FindByPredicate(
+            [&ShardClass](const FItemAmount& X) { return X.ItemClass == ShardClass; });
+        if (FoundShard)
+        {
+            FoundShard->Amount += ShardTotal;
+        }
+        else
+        {
+            GWT_Debt.Add(FItemAmount(ShardClass, ShardTotal));
+        }
+        WT_WARNF(TEXT("[wt-debt] backfilled %d shard(s) from %d revoked node(s) (debt file from an older build)."),
+                 ShardTotal, GWT_DebtSources.Num());
+        WT_SaveDebt(World);        // 补进去的账必须马上落盘，否则下次读档丢了
+        WT_NotifyPlayerMessage(World, FString::Printf(
+            TEXT("「智能工厂」研究被收回：背包中的强化能量碎片 %d 个一并收回（背包不足的部分记为欠账，获得碎片后自动扣还）。"),
+            ShardTotal));
+    }
+    IFileManager::Get().MakeDirectory(*FPaths::GetPath(FlagPath), true);
+    FFileHelper::SaveStringToFile(FString(), *FlagPath);   // 标记落盘：一次即永久
+}
+
+// 当前已处理过的存档槽（避免每秒重复读盘 / 换档时自动重载）。
+static FString GWT_DebtSlotHandled;
+
+static void WT_SyncDebtPersistence(UWorld* World)
+{
+    const FString Session = WT_DebtSessionName(World);
+    if (Session.IsEmpty() || Session == GWT_DebtSlotHandled)
+    {
+        return;
+    }
+ // ★ 首次绑定（还没记过任何存档名）且内存里已经有欠账：那是**本档刚算出来的**
+ //   （进度收回可能发生在 GameMode 填好存档名之前，那时 SaveDebt 因路径为空而跳过）。
+ //   这种情况绝不能当成"换档"清掉，就地认领并补落盘。丢账比多扣更不可接受。
+    if (GWT_DebtSlotHandled.IsEmpty() && GWT_Debt.Num() > 0)
+    {
+        GWT_DebtSlotHandled = Session;
+        WT_SaveDebt(World);
+        return;
+    }
+ // 换档：上一档每次扣减都实时落盘（防御性再存一遍），然后清内存并从新档读回。
+    GWT_DebtSlotHandled = Session;
+    GWT_Debt.Empty();
+    WT_StopDebtTicker();
+    WT_LoadDebt(World);
+}
+
+static void WT_NotifyPlayerMessage(UWorld* World, const FString& Msg);   // 前向（债务 ticker 先用到）
+
+static FString WT_FormatItemAmounts(const TArray<FItemAmount>& Cost, bool bAsDebt = false)
+{
+    FString S;
+    for (const FItemAmount& A : Cost)
+    {
+        if (!A.ItemClass || A.Amount <= 0)
+        {
+            continue;
+        }
+        const FString Name = UFGItemDescriptor::GetItemName(A.ItemClass).ToString();
+        if (!S.IsEmpty())
+        {
+            S += TEXT("、");
+        }
+        if (bAsDebt)
+        {
+            S += FString::Printf(TEXT("%s×-%d"), *Name, A.Amount);
+        }
+        else
+        {
+            S += FString::Printf(TEXT("%s×%d"), *Name, A.Amount);
+        }
+    }
+    return S;
+}
+
+/** 取本地玩家背包。mInventory 是普通 UPROPERTY（不是组件），用反射读。 */
+static UFGInventoryComponent* WT_GetLocalInventory(UWorld* World)
+{
+    AFGPlayerController* PC = World ? Cast<AFGPlayerController>(World->GetFirstPlayerController()) : nullptr;
+    AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+    if (!Char)
+    {
+        return nullptr;
+    }
+    if (FObjectProperty* IP = FindFProperty<FObjectProperty>(Char->GetClass(), TEXT("mInventory")))
+    {
+        return Cast<UFGInventoryComponent>(IP->GetObjectPropertyValue_InContainer(Char));
+    }
+    return nullptr;
+}
+
+struct FWTInvClassNumParms
+{
+    TSubclassOf<UFGItemDescriptor> ItemClass;
+    int32 Num;
+};
+
+struct FWTInvGetNumParms
+{
+    TSubclassOf<UFGItemDescriptor> ItemClass;
+    int32 ReturnValue;
+};
+
+static int32 WT_GetItemCount(UFGInventoryComponent* Inv, TSubclassOf<UFGItemDescriptor> ItemClass)
+{
+    UFunction* Fn = Inv ? Inv->FindFunction(TEXT("GetNumItems")) : nullptr;
+    if (!Fn)
+    {
+        return 0;
+    }
+    FWTInvGetNumParms P;
+    P.ItemClass = ItemClass;
+    P.ReturnValue = 0;
+    Inv->ProcessEvent(Fn, &P);
+    return P.ReturnValue;
+}
+
+/** 从背包扣最多 Num 个；返回实际扣掉的数量。 */
+static int32 WT_TakeItems(UFGInventoryComponent* Inv, TSubclassOf<UFGItemDescriptor> ItemClass, int32 Num)
+{
+    UFunction* Fn = Inv ? Inv->FindFunction(TEXT("Remove")) : nullptr;
+    if (!Fn || !ItemClass || Num <= 0)
+    {
+        return 0;
+    }
+    const int32 Have = WT_GetItemCount(Inv, ItemClass);
+    const int32 Take = FMath::Min(Have, Num);
+    if (Take <= 0)
+    {
+        return 0;
+    }
+    FWTInvClassNumParms P;
+    P.ItemClass = ItemClass;
+    P.Num = Take;
+    Inv->ProcessEvent(Fn, &P);
+    return Take;
+}
+
+static void WT_StopDebtTicker()
+{
+    if (GWT_DebtHandle.IsValid())
+    {
+        FTSTicker::GetCoreTicker().RemoveTicker(GWT_DebtHandle);
+        GWT_DebtHandle.Reset();
+    }
+    GWT_DebtWorld.Reset();
+}
+
+static bool WT_DebtTick(float)
+{
+    UWorld* W = GWT_DebtWorld.Get();
+    if (!W)
+    {
+        GWT_Debt.Empty();
+        WT_StopDebtTicker();
+        return false;
+    }
+    UFGInventoryComponent* Inv = WT_GetLocalInventory(W);
+    if (!Inv)
+    {
+        return true;   // 玩家不在，稍后继续
+    }
+    for (FItemAmount& D : GWT_Debt)
+    {
+        if (!D.ItemClass || D.Amount <= 0)
+        {
+            continue;
+        }
+        D.Amount -= WT_TakeItems(Inv, D.ItemClass, D.Amount);
+    }
+    GWT_Debt.RemoveAll([](const FItemAmount& D) { return !D.ItemClass || D.Amount <= 0; });
+    WT_SaveDebt(W);        // 每扣一次就落盘：崩溃/强退也不丢已还部分
+
+    if (GWT_Debt.Num() == 0)
+    {
+        WT_WARNF(TEXT("[wt-clawback] debt fully repaid."));
+        WT_NotifyPlayerMessage(W, TEXT("「智能工厂」研究材料欠账已全部还清。"));
+        WT_StopDebtTicker();
+        return false;
+    }
+    return true;
+}
+
+static void WT_StartDebtTicker(UWorld* World, const TArray<FItemAmount>& Debt)
+{
+    GWT_Debt = Debt;
+    GWT_DebtWorld = World;
+    if (GWT_DebtHandle.IsValid())
+    {
+        FTSTicker::GetCoreTicker().RemoveTicker(GWT_DebtHandle);
+    }
+    GWT_DebtHandle = FTSTicker::GetCoreTicker().AddTicker(
+        FTickerDelegate::CreateStatic(&WT_DebtTick), 3.0f);
+    WT_SaveDebt(World);    // 一产生欠账立刻落盘（玩家可能马上退出）
+}
+
+static void WT_NotifyPlayerMessage(UWorld* World, const FString& Msg)
+{
+    AFGPlayerController* PC = World ? Cast<AFGPlayerController>(World->GetFirstPlayerController()) : nullptr;
+    if (!PC)
+    {
+        return;
+    }
+    if (UFGGameUI* UI = PC->GetGameUI())
+    {
+        UI->ShowTextNotification(FText::FromString(Msg));
+    }
+}
+
+static void WT_ClearClawback()
+{
+    GWT_ClawbackCost.Empty();
+    GWT_ClawbackWorld.Reset();
+    GWT_ClawbackRevoked = 0;
+    GWT_ClawbackTries = 0;
+    if (GWT_ClawbackHandle.IsValid())
+    {
+        FTSTicker::GetCoreTicker().RemoveTicker(GWT_ClawbackHandle);
+        GWT_ClawbackHandle.Reset();
+    }
+}
+
+static bool WT_ClawbackTick(float)
+{
+    UWorld* W = GWT_ClawbackWorld.Get();
+    if (!W || GWT_ClawbackCost.Num() == 0)
+    {
+        WT_ClearClawback();
+        return false;
+    }
+    ++GWT_ClawbackTries;
+
+ // 玩家/背包用反射取，避免 ABI 直接读成员（mInventory 是普通 UPROPERTY 不是组件）。
+    AFGPlayerController* PC = Cast<AFGPlayerController>(W->GetFirstPlayerController());
+    UFGInventoryComponent* Inv = WT_GetLocalInventory(W);
+
+    if (!PC || !Inv)
+    {
+        if (GWT_ClawbackTries < 40)
+        {
+            return true;   // 玩家还没进世界，稍后再试
+        }
+        WT_WARNF(TEXT("[wt-clawback] inventory not ready after %d tries; unlock revoked, cost NOT charged (%d items)."),
+                 GWT_ClawbackTries, GWT_ClawbackRevoked);
+        WT_NotifyPlayerMessage(W,
+            TEXT("「智能工厂」研究进度已清理：收回未付费 / 超出 HUB 里程碑进度的研究。玩家背包未就绪，材料未补扣。"));
+        WT_ClearClawback();
+        return false;
+    }
+
+    TArray<FItemAmount> Debt;
+    for (const FItemAmount& A : GWT_ClawbackCost)
+    {
+        if (!A.ItemClass || A.Amount <= 0)
+        {
+            continue;
+        }
+        const int32 Took = WT_TakeItems(Inv, A.ItemClass, A.Amount);
+        const int32 Owe = A.Amount - Took;
+        if (Owe > 0)
+        {
+            Debt.Add(FItemAmount(A.ItemClass, Owe));
+        }
+    }
+
+    const FString CostText = WT_FormatItemAmounts(GWT_ClawbackCost);
+    WT_WARNF(TEXT("[wt-clawback] revoked %d wrongly-unlocked research; charged cost: %s; debt: %s"),
+             GWT_ClawbackRevoked, *CostText,
+             Debt.Num() > 0 ? *WT_FormatItemAmounts(Debt, true) : TEXT("none"));
+
+    if (Debt.Num() > 0)
+    {
+        WT_StartDebtTicker(W, Debt);
+        WT_NotifyPlayerMessage(W, FString::Printf(
+            TEXT("「智能工厂」研究进度已清理：共收回 %d 条（未付费 / 超出 HUB 里程碑进度）。应补扣：%s；背包不足，仍欠：%s（获得材料后自动扣还）。"),
+            GWT_ClawbackRevoked, *CostText, *WT_FormatItemAmounts(Debt, true)));
+    }
+    else
+    {
+        WT_NotifyPlayerMessage(W, FString::Printf(
+            TEXT("「智能工厂」研究进度已清理：共收回 %d 条（未付费 / 超出 HUB 里程碑进度）。已从背包补扣材料：%s。"),
+            GWT_ClawbackRevoked, *CostText));
+    }
+
+    WT_ClearClawback();
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// 12-05 二轮：研究等级 ↔ HUB 里程碑进度（用户定稿）
+//
+// 口径：
+//   · 白送的（purchased 里有、研究记录里没有 = 从没付过材料）→ **全部收回 + 补扣材料**；
+//   · 不符合当前里程碑进度的（等级超过 HUB 层级允许）→ **全部收回**（已付费的也收回）；
+//   · 真研究过、且符合进度 → **保留**（玩家花过材料，不能一读档就没收）。
+//
+// 「最高已购 HUB 层级」不硬编码类名：按 mTechTier 扫全部 EST_Milestone 类，取
+// IsSchematicPurchased 的最大 tier（与 HUB/MAM 界面读的是同一个字段）。本模组入口
+// 里程碑（URemote_FactoryMilestone，恒定 mTechTier=1）排除，否则「只买了智能工厂
+// 里程碑」会被误判成已到 HUB T1 之后的层级。
+//
+// 层级 → 允许的最高研究等级（设计表 §门禁①：阶段1=T1/T2、2=T3/T4、3=T5/T6、
+// 4=T7/T8、5=T9，一律取该阶段**最低**层级）：
+//   T1,T2 → Lv4    T3,T4 → Lv8    T5,T6 → Lv12    T7,T8 → Lv16    T9 → Lv20
+// ---------------------------------------------------------------------------
+static int32 WT_MaxAllowedResearchLevel(UWorld* World)
+{
+ // 本函数由每秒自愈 ticker 调用，全类遍历 + 逐个 IsSchematicPurchased 有开销 ⇒ 2s 缓存。
+ // -1（管理器未就绪 / 类注册异常）也会被缓存 2s，下一轮自动重试。
+    static TWeakObjectPtr<UWorld> CachedWorld;
+    static double                 CachedAt = -1.0e9;
+    static int32                  CachedMax = -1;
+    const double Now = FPlatformTime::Seconds();
+    if (CachedWorld.Get() == World && (Now - CachedAt) < 2.0)
+    {
+        return CachedMax;
+    }
+
+    int32 Result = -1;
+    if (World && World->GetTimeSeconds() >= 20.0)
+    {
+        if (AFGSchematicManager* SM = AFGSchematicManager::Get(World))
+        {
+            int32 Highest = INDEX_NONE;
+            int32 Scanned = 0;
+            for (TObjectIterator<UClass> It; It; ++It)
+            {
+                UClass* C = *It;
+                if (!C || !C->IsChildOf(UFGSchematic::StaticClass())) continue;
+                if (C->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists)) continue;
+                if (C->IsChildOf(URemote_FactoryMilestone::StaticClass())) continue;   // 本模组里程碑不算 HUB 进度
+                if (UFGSchematic::GetType(C) != ESchematicType::EST_Milestone) continue;
+                ++Scanned;
+                const int32 T = UFGSchematic::GetTechTier(C);
+                if (T <= Highest) continue;                 // 已有更高层级，省掉一次 IsSchematicPurchased
+                if (SM->IsSchematicPurchased(C))
+                {
+                    Highest = T;
+                }
+            }
+            if (Scanned > 0)     // Scanned==0 = 类注册异常（不是玩家没买）⇒ 保持 -1 跳过判定，防误清
+            {
+                if (Highest >= 9)      Result = WT_MaxUpgradeLevel;   // 20
+                else if (Highest >= 7) Result = 16;
+                else if (Highest >= 5) Result = 12;
+                else if (Highest >= 3) Result = 8;
+                else                   Result = 4;   // T1/T2；还没买任何原版里程碑也按阶段 1 处理
+            }
+        }
+    }
+
+    CachedWorld = World;
+    CachedAt = Now;
+    CachedMax = Result;
+    return Result;
+}
+
+/** 从类名解析研究等级（`WTUpg_Cap_S1_L01` → 1；`WTUpg_FinalPlain_L17` → 17）。 */
+static int32 WT_LevelFromResearchClass(UClass* Cls)
+{
+    if (!Cls)
+    {
+        return 0;
+    }
+    const FString Name = Cls->GetName();
+    const int32 Pos = Name.Find(TEXT("_L"), ESearchCase::CaseSensitive, ESearchDir::FromEnd);
+    return (Pos == INDEX_NONE) ? 0 : FCString::Atoi(*Name.Mid(Pos + 2));
+}
+
 /** 强校验 + 损坏即重建（对外，供 IsTreeFullyResearched 钩子调用）。 */
 // ★★11-26 晚 研究树从代码层自动修（肥鱼方案）
 // 根因：WTUpg_* 是 MAM 研究节点(EST_MAM)，研究完写研究树、不进 SchematicManager 的
@@ -1469,19 +2165,325 @@ static void WT_RebuildMergedTree(UWorld* World)
 // 修法：把 WT_GetAllUpgradeResearch() 全部补进 mPurchasedSchematics（幂等）。
 // 挂在 WT_ValidateAndRepairTree 开头（每秒自愈 ticker 已调用），读档后一秒内自动完成。
 // 反射读写 protected 字段，不动 AccessTransformers、不重烤模块。
-static void WT_EnsureUpgradeSchematicsPurchased(UWorld* World)
+static bool WT_EnsureUpgradeSchematicsPurchased(UWorld* World)
 {
     AFGSchematicManager* SM = World ? AFGSchematicManager::Get(World) : nullptr;
     if (!SM)
     {
-        return;
+        return false;
     }
     FArrayProperty* PP = FindFProperty<FArrayProperty>(SM->GetClass(), TEXT("mPurchasedSchematics"));
     if (!PP)
     {
-        return;
+        return false;
     }
+
+ // 客机不写：purchased 与 mCompletedResearch 都靠复制同步，客机上做"删未完成的 WTUpg_*"
+ // 会在复制时序空窗里误删，交给主机修好再复制下来即可。
+    if (World->GetNetMode() == NM_Client)
+    {
+        return false;
+    }
+
+ // ★★12-05 修正（黑档：新开局整棵「智能工厂」树全打勾 + 显示"(已完成)"）
+ //   旧实现在这里**无条件**把 WT_GetAllUpgradeResearch() 的 56 个 WTUpg_* 全塞进
+ //   mPurchasedSchematics（只为了修"全解锁老档树不推进"）。后果：任何新档第一次
+ //   进世界就被补满 ⇒ 全部节点判定为已购 ⇒ MAM 里整棵树通关，玩家没作弊也中招。
+ //   正解：判据换成 AFGResearchManager::mCompletedResearch（SaveGame+Replicated，
+ //   原版 MAM 的完成状态就存这里）。只补真正研究完成的；反过来，purchased 里
+ //   存在但研究记录里没有的 WTUpg_*（被旧版污染的老档）就地移除。
+ //   注意不能直接调 IsResearchComplete()：SDK 里是空桩（FGResearchManager.cpp:50
+ //   返回 bool()），链接进来恒 false，只能反射读字段。
+    TSet<UClass*> Completed;
+    AFGResearchManager* RM = AFGResearchManager::Get(World);
+ // ★ 安全门（12-05 三轮）：管理器未就绪时 Completed 恒空，此时任何 WTUpg_* 都会被判成
+ //   "从没付过材料" ⇒ 整棵树枝被收回 + 按成本补扣玩家材料。这是不可恢复的误伤，
+ //   所以拿不到管理器就直接放弃本轮（一秒后 ticker 再来），绝不在空集合上做判定。
+    if (!RM)
+    {
+        return false;
+    }
+    {
+ // 判定口径（12-05 用户定稿）：**玩家已花材料的研究才保留** ——
+ //   mCompletedResearch    = 已完成（含已完成未领取）
+ //   mSavedOngoingResearch = 已付费、正在倒计时（读档会重启）
+ //   mOngoingResearch      = 当前正在倒计时（运行时）
+ // 三者都是 SaveGame / 复制同步；不在其中一律视为"从没研究过"。
+ // 返回 false = 结构口径读不到（SDK 变动），调用方必须整体放弃，否则会误清。
+        auto CollectSchematics = [&Completed, RM](const TCHAR* PropName) -> bool
+        {
+            FArrayProperty* RP = FindFProperty<FArrayProperty>(RM->GetClass(), PropName);
+            FStructProperty* SP = (RP && RP->Inner) ? CastField<FStructProperty>(RP->Inner) : nullptr;
+            const FWTResearchSchematicReader Read = WT_MakeResearchSchematicReader(SP);
+            if (!RP || !SP || !Read)
+            {
+                return false;
+            }
+            FScriptArrayHelper RA(RP, RP->ContainerPtrToValuePtr<void>(RM));
+            for (int32 k = 0; k < RA.Num(); ++k)
+            {
+                if (UClass* C = Read(RA.GetRawPtr(k))) { Completed.Add(C); }
+            }
+            return true;
+        };
+ // mCompletedResearch 是"付过材料"的主依据；连它都读不到说明反射口径失效 ⇒ 放弃本轮。
+        if (!CollectSchematics(TEXT("mCompletedResearch")))
+        {
+            WT_WARNF(TEXT("[wt-purge] mCompletedResearch unreadable on %s; skip this pass (no revoke)."),
+                     *RM->GetClass()->GetName());
+            return false;
+        }
+        CollectSchematics(TEXT("mSavedOngoingResearch"));
+        CollectSchematics(TEXT("mOngoingResearch"));
+    }
+
+    TSet<UClass*> WTUpgSet;
+    for (TSubclassOf<UFGSchematic> C : WT_GetAllUpgradeResearch())
+    {
+        if (C) { WTUpgSet.Add(C.Get()); }
+    }
+
+ // 欠账冲抵（12-05 根治配套）：欠账落盘后必须防止**同一笔材料扣两次** ——
+ //   玩家被收回研究后，如果走正常流程重新研究并把材料付了，那笔欠账就该免除；
+ //   否则他还得再还一遍，等于双倍收费。
+ //   判据：与上一帧的 Completed 快照比较，**新增**的 WTUpg_* 就是"刚付费研究成功"的，
+ //   把它对应的成本从 GWT_Debt 里扣掉（整条成本按类结算，不做逐物品精确对冲 ——
+ //   成本表按节点固定，处理器更简单且不会漏）。
+ //   首次运行只建基线、不冲抵：老档读进来的 Completed 全是历史付费研究，
+ //   它们与欠账无关（欠账来自"白送被收回"），不能拿来抵账。
+    static bool          GWT_PrevInit = false;
+    static TSet<UClass*> GWT_Prev;
+    if (GWT_Debt.Num() > 0 && GWT_PrevInit)
+    {
+        int32 Cleared = 0;
+        for (UClass* C : Completed)
+        {
+            if (!C || GWT_Prev.Contains(C) || !WTUpgSet.Contains(C))
+            {
+                continue;
+            }
+ // 只抵"产生这笔欠账"的节点：超进度收回的节点不补扣材料，重新研究它们
+ // 不该抵掉别人的欠账。GWT_DebtSources 为空（老格式文件/内存态）时退回旧判据。
+            if (GWT_DebtSources.Num() > 0 && !GWT_DebtSources.Contains(C))
+            {
+                continue;
+            }
+            for (const FItemAmount& A : UFGSchematic::GetCost(TSubclassOf<UFGSchematic>(C)))
+            {
+                if (!A.ItemClass || A.Amount <= 0)
+                {
+                    continue;
+                }
+                for (FItemAmount& D : GWT_Debt)
+                {
+                    if (D.ItemClass == A.ItemClass)
+                    {
+                        D.Amount = FMath::Max(0, D.Amount - A.Amount);
+                        break;
+                    }
+                }
+            }
+ // ★12-05：碎片补偿也要冲抵。收回时按该级登记额扣过/欠过碎片，玩家重新付费研究并
+ //   重新领到补偿后，欠账里这笔必须同步抹掉，否则等于同一份碎片收两次。
+            const int32 RepaidShard = WT_GetShardGrantFor(C);
+            if (RepaidShard > 0)
+            {
+                const TSubclassOf<UFGItemDescriptor> ShardClass(UWTUpgradePowerShardDescriptor::StaticClass());
+                for (FItemAmount& D : GWT_Debt)
+                {
+                    if (D.ItemClass == ShardClass)
+                    {
+                        D.Amount = FMath::Max(0, D.Amount - RepaidShard);
+                        break;
+                    }
+                }
+            }
+            ++Cleared;
+        }
+        GWT_Debt.RemoveAll([](const FItemAmount& D) { return !D.ItemClass || D.Amount <= 0; });
+        if (Cleared > 0)
+        {
+            WT_WARNF(TEXT("[wt-debt] %d re-paid research node(s) offset against debt (left=%d entries)."),
+                     Cleared, GWT_Debt.Num());
+            WT_SaveDebt(World);
+        }
+    }
+ // 快照无条件更新（欠账归零后也要跟上），否则下笔欠账会把历史研究误判成"刚付费"。
+    GWT_Prev = Completed;
+    GWT_PrevInit = true;
+
     FScriptArrayHelper Arr(PP, PP->ContainerPtrToValuePtr<void>(SM));
+
+ // ① 清理（12-05 二轮，用户定稿）：
+ //   · 白送的（purchased 有、研究记录里没有 = 从没付过材料）→ 全部收回 + 补扣材料；
+ //   · 不符合里程碑进度的（等级 > 当前 HUB 层级允许）→ 全部收回（已付费的也收回）；
+ //   · 真研究过 + 符合进度 → **保留**（玩家花过材料，不能一读档就没收）。
+ //   早前那版是「整棵树全清」，问题是每次读档都会把玩家正常研究的进度也抹掉、还反复
+ //   弹"已全部重置"，所以改成按上面三条逐个判定；Purge 也只删**真正被收回的**那些类，
+ //   否则保留下来的研究记录被删掉后，下帧就会变成"白送"而被补扣一次材料。
+    TArray<TSubclassOf<UFGSchematic>> Keep;
+    TArray<TSubclassOf<UFGSchematic>> RevokedGift;   // 未研究却被白送的（要补扣材料）
+    TSet<UClass*>                      RevokedSet;   // 真正被收回的类（Purge 只删这些）
+    const int32 AllowedMax = WT_MaxAllowedResearchLevel(World);   // -1 = 未知 ⇒ 跳过超进度判定
+ // ★ 超进度判定的稳定期（12-05 三轮）：玩家刚在 HUB 买完里程碑时，purchased 的写入/复制
+ //   可能还没到位 ⇒ AllowedMax 短暂偏低 ⇒ 会把"刚合法研究的一级"误判成超进度收掉（不可撤销
+ //   地删研究记录）。所以前 60 秒只做"白送收回"，超进度判定等世界稳下来再启用。
+ //   白送判定不用这个门槛：它只比 purchased 与本地 SaveGame 的研究记录，与时序无关。
+    const bool bTierCheckReady = (World && World->GetTimeSeconds() >= 60.0);
+    Keep.Reserve(Arr.Num());
+    int32 Removed = 0;
+    int32 RemovedGift = 0;
+    int32 RemovedOverTier = 0;
+    for (int32 k = 0; k < Arr.Num(); ++k)
+    {
+        TSubclassOf<UFGSchematic>* C = reinterpret_cast<TSubclassOf<UFGSchematic>*>(Arr.GetRawPtr(k));
+        if (!C || !*C)
+        {
+            continue;
+        }
+        UClass* Cls = C->Get();
+        if (WTUpgSet.Contains(Cls))
+        {
+            const bool  bPaid     = Completed.Contains(Cls);
+            const int32 Lv        = WT_LevelFromResearchClass(Cls);
+            const bool  bOverTier = (bTierCheckReady && AllowedMax > 0 && Lv > AllowedMax);
+            if (bPaid && !bOverTier)
+            {
+                Keep.Add(*C);          // 真研究 + 符合进度：保留
+                continue;
+            }
+            ++Removed;
+            RevokedSet.Add(Cls);
+            if (!bPaid)
+            {
+                ++RemovedGift;
+                RevokedGift.Add(*C);
+            }
+            else
+            {
+                ++RemovedOverTier;
+            }
+            continue;
+        }
+        Keep.Add(*C);
+    }
+    if (Removed > 0)
+    {
+        Arr.Resize(0);
+        for (const TSubclassOf<UFGSchematic>& C : Keep)
+        {
+            Arr.AddValue();
+            *reinterpret_cast<TSubclassOf<UFGSchematic>*>(Arr.GetRawPtr(Arr.Num() - 1)) = C;
+        }
+
+ // 研究记录一并清空（只删 WTUpg_*，原版其他树的研究记录一条不动）。
+        int32 PurgedCompleted = 0;
+        int32 PurgedOngoing = 0;
+        {
+            // RM 在上面的安全门里已确认非空，直接复用（不再重复 Get，也不遮蔽外层变量）。
+            auto Purge = [&RevokedSet](UObject* Owner, const TCHAR* PropName) -> int32
+            {
+                FArrayProperty* AP = FindFProperty<FArrayProperty>(Owner->GetClass(), PropName);
+                FStructProperty* SP = (AP && AP->Inner) ? CastField<FStructProperty>(AP->Inner) : nullptr;
+                const FWTResearchSchematicReader Read = WT_MakeResearchSchematicReader(SP);
+                if (!AP || !SP || !Read)
+                {
+                    return 0;
+                }
+                FScriptArrayHelper A(AP, AP->ContainerPtrToValuePtr<void>(Owner));
+                int32 N = 0;
+                for (int32 k = A.Num() - 1; k >= 0; --k)
+                {
+                    UClass* C = Read(A.GetRawPtr(k));
+                    if (C && RevokedSet.Contains(C))
+                    {
+                        A.RemoveValues(k, 1);
+                        ++N;
+                    }
+                }
+                return N;
+            };
+            PurgedCompleted += Purge(RM, TEXT("mCompletedResearch"));
+            PurgedOngoing   += Purge(RM, TEXT("mSavedOngoingResearch"));
+            PurgedOngoing   += Purge(RM, TEXT("mOngoingResearch"));
+        }
+
+ // 补扣研究成本：只算"白送"的部分，交给 ticker 从玩家背包扣（不足记欠账）。
+        TArray<FItemAmount> Cost;
+        for (const TSubclassOf<UFGSchematic>& Sch : RevokedGift)
+        {
+ // 记录来源节点：玩家之后重新付费研究它时用来精确冲抵欠账。
+            if (UClass* SC = Sch.Get())
+            {
+                GWT_DebtSources.Add(SC);
+            }
+            for (const FItemAmount& A : UFGSchematic::GetCost(Sch))
+            {
+                if (!A.ItemClass || A.Amount <= 0)
+                {
+                    continue;
+                }
+                FItemAmount* Found = Cost.FindByPredicate(
+                    [&A](const FItemAmount& X) { return X.ItemClass == A.ItemClass; });
+                if (Found)
+                {
+                    Found->Amount += A.Amount;
+                }
+                else
+                {
+                    Cost.Add(A);
+                }
+            }
+        }
+        // ★12-05 收回配套（用户实测：研究收了，背包里的强化碎片没退）
+        //   碎片是"该级研究完成"时按 WT_RegisterShardGrant 发到背包的，研究没了收益就该退。
+        //   覆盖全部被收回的节点（白送 + 超进度）：两者都已领过碎片。
+        //   并入同一条补扣链（Cost → ticker 从背包扣，不足记欠账并落盘）。
+        //   同时清掉"已发放"标记：玩家重新付费研究同一级时能再领到，不会白付材料。
+        //   重新研究后欠账里这笔碎片由下面的"新增节点冲抵"抹掉 —— 闭环，不双倍收。
+        int32 ShardClawback = 0;
+        for (UClass* RevokedCls : RevokedSet)
+        {
+            const int32 ShardAmt = WT_GetShardGrantFor(RevokedCls);
+            if (ShardAmt > 0)
+            {
+                ShardClawback += ShardAmt;
+                WT_ResetShardGrantFor(RevokedCls);
+            }
+        }
+        if (ShardClawback > 0)
+        {
+            const TSubclassOf<UFGItemDescriptor> ShardClass(UWTUpgradePowerShardDescriptor::StaticClass());
+            FItemAmount* FoundShard = Cost.FindByPredicate(
+                [&ShardClass](const FItemAmount& X) { return X.ItemClass == ShardClass; });
+            if (FoundShard)
+            {
+                FoundShard->Amount += ShardClawback;
+            }
+            else
+            {
+                Cost.Add(FItemAmount(ShardClass, ShardClawback));
+            }
+        }
+
+        GWT_ClawbackCost = Cost;
+        GWT_ClawbackWorld = World;
+        GWT_ClawbackRevoked = Removed;
+        GWT_ClawbackTries = 0;
+        if (GWT_ClawbackHandle.IsValid())
+        {
+            FTSTicker::GetCoreTicker().RemoveTicker(GWT_ClawbackHandle);
+        }
+        GWT_ClawbackHandle = FTSTicker::GetCoreTicker().AddTicker(
+            FTickerDelegate::CreateStatic(&WT_ClawbackTick), 0.5f);
+
+        WT_WARNF(TEXT("[wt-purge] revoked %d WTUpg_* (gift=%d, over-tier=%d; allowedMaxLv=%d); "
+                      "purged completed=%d, ongoing=%d; gift cost=%d entries."),
+                 Removed, RemovedGift, RemovedOverTier, AllowedMax,
+                 PurgedCompleted, PurgedOngoing, Cost.Num());
+    }
+
+ // ② 补：真正研究完成但还没进 purchased 的（正常游戏每完成一级研究后由 ticker 补一次）。
     TSet<TSubclassOf<UFGSchematic>> Have;
     for (int32 k = 0; k < Arr.Num(); ++k)
     {
@@ -1492,22 +2494,33 @@ static void WT_EnsureUpgradeSchematicsPurchased(UWorld* World)
     for (TSubclassOf<UFGSchematic> C : WT_GetAllUpgradeResearch())
     {
         if (!C || Have.Contains(C)) { continue; }
+        if (!Completed.Contains(C.Get())) { continue; }   // 没研究过的一律不发
+ // ② 也不能把"超进度"的补回来：① 刚把它们收掉，这里再补等于白收（还每帧来回抖）。
+        if (AllowedMax > 0 && WT_LevelFromResearchClass(C.Get()) > AllowedMax) { continue; }
         Arr.AddValue();
         *reinterpret_cast<TSubclassOf<UFGSchematic>*>(Arr.GetRawPtr(Arr.Num() - 1)) = C;
         Have.Add(C);
         ++Added;
     }
-    if (Added > 0)
+    if (Added > 0 || Removed > 0)
     {
-        WT_WARNF(TEXT("[wt-autopurchase] added %d WTUpg_* schematics to purchased (total %d) -> tree will advance."),
-                 Added, Arr.Num());
+        WT_WARNF(TEXT("[wt-autopurchase] synced WTUpg_* with research record: added %d, removed %d "
+                      "(completed-research=%d, purchased total %d)."),
+                 Added, Removed, Completed.Num(), Arr.Num());
     }
+    return (Added > 0 || Removed > 0);
 }
 
 void WT_ValidateAndRepairTree(UWorld* World)
 {
+ // 欠账持久化：换档/首次进世界时从盘上读回未还清的部分（关游戏不能赖账）。
+    WT_SyncDebtPersistence(World);
+
  // ★★自动补 purchased：必须在树推进/依赖判定之前跑，否则首帧依赖仍全 false。
-    WT_EnsureUpgradeSchematicsPurchased(World);
+ // 返回值 = 列表有增删（新档 0 条 / 被旧版污染的老档会 remove）。有变化就必须重置
+ // WT_Blocks 的 Current 并按新 purchased 重推，否则内存里已推进到 L4 的 block 不会回退，
+ // 玩家不重启游戏就看不到树恢复。
+    const bool bPurchChanged = WT_EnsureUpgradeSchematicsPurchased(World);
 
  // 第一道闸门：廉价存活校验（悬空/已释放节点，IsValidLowLevelFast 拦得住）。
     bool bCorrupt = WT_TreeIsCorrupt();
@@ -1516,10 +2529,12 @@ void WT_ValidateAndRepairTree(UWorld* World)
  // 用 SEH 安全探测，命中即视为需重建。
     bool bUnsafe = !bCorrupt && !WT_MergedTreeNodesSafe();
 
-    if (bCorrupt || bUnsafe)
+    if (bCorrupt || bUnsafe || bPurchChanged)
     {
         WT_WARNF(TEXT("[wt-repair] merged tree %s -> rebuilding to clear bad node."),
-                 bCorrupt ? TEXT("corrupt/dead nodes detected") : TEXT("passed alive-check but SEH probe failed"));
+                 bCorrupt ? TEXT("corrupt/dead nodes detected")
+                          : (bUnsafe ? TEXT("passed alive-check but SEH probe failed")
+                                     : TEXT("purchased list resynced with research record")));
         WT_RebuildMergedTree(World);
  // 重建后立刻按已购状态推进到正确等级（不递归进本函数，避免重复自检开销）。
         const AFGSchematicManager* SM = World ? AFGSchematicManager::Get(World) : nullptr;
@@ -1545,6 +2560,16 @@ void WT_ValidateAndRepairTree(UWorld* World)
             }
             WT_WARNF(TEXT("[wt-repair] tree rebuilt + advanced -> %d live nodes."), NewNodes.Num());
         }
+    }
+
+ // ★12-05 收回配套（用户实测：电池蓄电量 / 云端容量 收了研究却还是旧值）
+ //   已放置的升级建筑不会自己回退：电池容量是运行时写的 float、云端站容量是库存格数，
+ //   都只在 BeginPlay 或"研究推进脉冲"里重算。研究被**收回**时没有任何脉冲会来，
+ //   只能在这里补一次立即刷新（WT_RefreshResearchedUpgrades 走一遍电池/云端/加速器）。
+ //   远处未加载的建筑由各自 BeginPlay 按当前等级重算，天然覆盖。
+    if (bPurchChanged)
+    {
+        WT_RefreshResearchedUpgrades(World);
     }
 
  // 回归修复开 MAM 研究树显示空白 / "研究树没了"）
@@ -1575,6 +2600,9 @@ void WT_ValidateAndRepairTree(UWorld* World)
     {
         CDO->EnsureUnlockDependencies();
     }
+
+ // 里程碑阶段门禁的延迟补挂（Apply 期原版里程碑蓝图类可能还没注册完）。
+    WT_EnsureMilestoneGates();
 }
 
 // ---------------------------------------------------------------------------

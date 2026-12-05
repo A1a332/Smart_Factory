@@ -5,6 +5,8 @@
 #include "Remote_FactoryCloudQuota.h"         // 云端配额等级系数（基线 + 每级倍数）
 #include "Unlocks/FGUnlockInfoOnly.h"          // 奖励区文字行= BP_UnlockInfoOnly_C（其基类）
 #include "UObject/TextProperty.h"              // FTextProperty（反射写 mUnlockName/mUnlockDescription）
+#include "UObject/UObjectIterator.h"          // TObjectIterator（按 mTechTier 扫原版里程碑，阶段门禁）
+#include "UObject/UnrealType.h"               // FindFProperty / FScriptArrayHelper（运行期补挂门禁依赖）
 #include "Engine/Texture2D.h"                  // mUnlockIconBig/Small 写的是 UTexture2D*
 #include "FGSchematicManager.h"
 #include "Unlocks/FGUnlockRecipe.h"
@@ -142,6 +144,22 @@ void WT_RegisterShardGrant(UClass* SchematicClass, int32 Amount)
     if (SchematicClass && Amount > 0)
     {
         GWTShardGrantBySchematic.Add(SchematicClass, Amount);
+    }
+}
+
+// ★12-05：收回研究时按登记额把碎片扣回（用户口径：背包里的能量碎片也要一并收回）。
+int32 WT_GetShardGrantFor(UClass* SchematicClass)
+{
+    const int32* pAmt = SchematicClass ? GWTShardGrantBySchematic.Find(SchematicClass) : nullptr;
+    return pAmt ? *pAmt : 0;
+}
+
+// 收回后清标记：重新研究会再发一次，玩家不会"付了材料却拿不到碎片"。
+void WT_ResetShardGrantFor(UClass* SchematicClass)
+{
+    if (SchematicClass)
+    {
+        GWTShardGranted.Remove(SchematicClass);
     }
 }
 
@@ -760,6 +778,75 @@ void UWTUpgradeResearchBase::WT_RefreshPrereqText(AFGSchematicManager* SM)
 }
 
 // ================================================================================================
+// HUB 层级里程碑扫描（阶段门禁用）
+//
+// 为什么必须运行时扫、不能硬编码类名：原版里程碑是蓝图类（Schematic_*_C），历史上一直没
+// 核实全（设计表 §门禁① 留的 TODO 就是这句「原版 T3~T8 里程碑类名未核实，硬挂错类会永久
+// 锁死研究树」）。这里改成按 `mTechTier` 反查 —— 数据来源和 MAM/HUB 界面用的是同一个字段
+// （`UFGSchematic::GetTechTier` 读 CDO 的 mTechTier，FGSchematic.cpp:44 真实现），
+// 因此不需要知道任何类名。
+//
+// 排除本模组自己的 `URemote_FactoryMilestone`：它同样标 EST_Milestone，但恒定 mTechTier=1，
+// 留在表里会把「只买了智能工厂里程碑」误判成「已到 HUB T1」。
+// ================================================================================================
+static const TArray<TSubclassOf<UFGSchematic>>& WT_MilestonesOfTier(int32 Tier);
+
+// 待补挂表：Apply 期原版里程碑类还没注册完 ⇒ 门禁没挂上，登记 (CDO 类 → 需达到的 HUB 层级)，
+// 等运行期类齐了由 WT_EnsureMilestoneGates() 补挂（幂等，挂完清表）。
+static TMap<UClass*, int32> GWT_PendingMilestoneGate;
+static bool                 GWT_MilestoneGatesDone = false;
+
+static const TArray<TSubclassOf<UFGSchematic>>& WT_MilestonesOfTier(int32 Tier)
+{
+ // Apply() 会对 56 个 CDO 各跑一次，扫描结果按层级缓存（同一进程内不变）。
+ //
+ // ★ 只缓存**非空**结果（12-05 三轮）。Apply 跑在 WorldModule 的 CONSTRUCTION 阶段，
+ //   此时原版里程碑蓝图类（Schematic_*_C）未必已随包注册完 —— 扫到 0 条若被缓存，
+ //   门禁就永久不挂（等于放行，功能形同虚设）。空结果不缓存，交给运行期补挂
+ //   （WT_EnsureMilestoneGates）在类注册齐后重新扫。
+    static TMap<int32, TArray<TSubclassOf<UFGSchematic>>> Cache;
+    static const TArray<TSubclassOf<UFGSchematic>> Empty;
+    if (const TArray<TSubclassOf<UFGSchematic>>* Found = Cache.Find(Tier))
+    {
+        return *Found;
+    }
+
+    TArray<TSubclassOf<UFGSchematic>> Out;
+    for (TObjectIterator<UClass> It; It; ++It)
+    {
+        UClass* C = *It;
+        if (!C || !C->IsChildOf(UFGSchematic::StaticClass()))
+        {
+            continue;
+        }
+        if (C->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
+        {
+            continue;
+        }
+        if (C->IsChildOf(URemote_FactoryMilestone::StaticClass()))
+        {
+            continue;   // 本模组的入口里程碑不算 HUB 进度
+        }
+        if (UFGSchematic::GetType(C) != ESchematicType::EST_Milestone)
+        {
+            continue;
+        }
+        if (UFGSchematic::GetTechTier(C) != Tier)
+        {
+            continue;
+        }
+        Out.Add(C);
+    }
+    if (Out.Num() == 0)
+    {
+        return Empty;
+    }
+    WT_LOGF(TEXT("[research] HUB tier %d -> %d vanilla milestone class(es) for stage gate."),
+            Tier, Out.Num());
+    return Cache.Add(Tier, MoveTemp(Out));
+}
+
+// ================================================================================================
 // Apply —— 把一个 CDO 配成研究节点
 // ================================================================================================
 void UWTUpgradeResearchBase::Apply(EWTUpgradeTrack Track, int32 Level, EWTFinalRoute Route)
@@ -1289,6 +1376,35 @@ void UWTUpgradeResearchBase::Apply(EWTUpgradeTrack Track, int32 Level, EWTFinalR
         }
     }
 
+ // ─────────────────────────────────────────────────────────────────────────────
+ // ⑥ 里程碑阶段门禁（12-05 用户定稿：不符合里程碑进度的不许研究，已研究的全部收回）
+ //   病象：整棵树 mTechTier 被压成 1（为了让 T1 就能看见整棵树），于是玩家 HUB 只到 T1
+ //         时就能在 MAM 里一路研究到 Lv20 —— 加成远超当前实际产能，而所需材料（钢、铝、
+ //         超级计算机…）的产线还没解锁 ⇒「材料拿不到、加成超标」。
+ //   口径（设计表 §门禁①）：阶段1=T1/T2、阶段2=T3/T4、阶段3=T5/T6、阶段4=T7/T8、
+ //         阶段5=T9。取每阶段**最低**层级作门槛 ⇒ 阶段2→T3、阶段3→T5、阶段4→T7、末段→T9；
+ //         阶段1 已挂本模组 T1 里程碑入口门禁，不重复。
+ //   语义：ANY-of PurchasedDependency（该层级任一原版里程碑已购即放行）。里程碑必须顺序
+ //         购买 ⇒ 买到 T7 必然已过 T1~T6，等价于「最高已购层级 ≥ 门槛」；同一层级有多个
+ //         里程碑时买任一个即可，不会因为选错而永久锁死。扫不到就不挂（宁可放行，不锁死）。
+ // ─────────────────────────────────────────────────────────────────────────────
+    const int32 ReqTier = bFinal ? 9 : ((Stage - 1) * 2 + 1);
+    TArray<TSubclassOf<UFGSchematic>> TierMilestones;   // ⑥ 的门禁类；ReqTier<3 时保持为空
+    if (ReqTier >= 3)
+    {
+        TierMilestones = WT_MilestonesOfTier(ReqTier);
+        if (TierMilestones.Num() > 0)
+        {
+            AddAnyPurchasedDep(TierMilestones);
+        }
+        else
+        {
+ // 原版里程碑类还没注册齐（CONSTRUCTION 早于蓝图类加载）⇒ 先登记，运行期补挂。
+ // 不能在这里就放弃：否则门禁恒缺失 = 玩家能越过 HUB 进度一路研究。
+            GWT_PendingMilestoneGate.Add(GetClass(), ReqTier);
+        }
+    }
+
  // ：不可研究也写上说明原因 / 把前置条件写出来 / 已达成也标注（已达成）。
  // `Apply()` 在 CDO 期跑，此时没有存档、没有玩家 ⇒ 算不出哪条已达成。
  // 所以这里只**登记**基础描述 + 前置条件清单，达成状态交给世界侧 1s 定时器
@@ -1393,11 +1509,164 @@ void UWTUpgradeResearchBase::Apply(EWTUpgradeTrack Track, int32 Level, EWTFinalR
             AddOne(TEXT("HUB T1 里程碑「智能工厂」已购买"), URemote_FactoryMilestone::StaticClass());
         }
 
+ // ⑥ 的文案：把「需 HUB Tn 里程碑」写进节点说明，否则玩家只看到锁着却不知道为什么。
+        if (ReqTier >= 3 && TierMilestones.Num() > 0)
+        {
+            FWTSchematicPrereq E;
+            E.Label       = FString::Printf(TEXT("HUB T%d 里程碑（任一）已购买"), ReqTier);
+            E.bRequireAll = false;
+            for (const TSubclassOf<UFGSchematic>& S : TierMilestones)
+            {
+                if (UClass* C = S.Get())
+                {
+                    E.Classes.Add(C);
+                }
+            }
+            Prereqs.Add(E);
+        }
+
         WT_RegisterPrereqText(GetClass(), mDescription.ToString(), Prereqs);
     }
 
     WT_LOGF(TEXT("[research] configured %s Lv%d (stage=%d route=%d, cost=%d lines, deps=%d)."),
             *mDisplayName.ToString(), Level, Stage, (int32)Route, mCost.Num(), mSchematicDependencies.Num());
+}
+
+// ================================================================================================
+// 运行期补挂：HUB 里程碑阶段门禁
+//
+// 为什么需要这层：Apply() 跑在 WorldModule 的 CONSTRUCTION 阶段，而原版里程碑是蓝图类
+// （Schematic_*_C），那时未必已随包注册完 ⇒ 按 mTechTier 反查可能一条都扫不到。若当场放弃，
+// 门禁就永久缺失 —— 玩家 HUB 只到 T1 也能在 MAM 里点到 Lv20，加成远超当前产能、所需材料
+// 的产线根本没解锁（用户报的"材料拿不到、加成超标"）。所以 Apply 只登记
+// (CDO 类 → 需达到的层级)，由本函数在世界 ticker 里等类注册齐之后补挂；挂完置 done，
+// 之后每次调用零开销。
+//
+// 依赖语义与 Apply 内的 AddAnyPurchasedDep 完全一致（ANY-of PurchasedDependency），
+// 只是类外不能直接碰 protected 成员，改走反射；语义相同。
+// ================================================================================================
+static UWT_SchematicPurchasedDep* WT_MakeAnyPurchasedDepRuntime(
+    UObject* Outer, const TArray<TSubclassOf<UFGSchematic>>& List)
+{
+    if (!Outer || List.Num() == 0)
+    {
+        return nullptr;
+    }
+    UWT_SchematicPurchasedDep* Dep = NewObject<UWT_SchematicPurchasedDep>(Outer);
+    if (!Dep)
+    {
+        return nullptr;
+    }
+    Dep->AddToRoot();   // 运行时 NewObject 必须钉住，否则 GC 后悬垂（WirelessPower 原型）
+
+    FArrayProperty* SP = FindFProperty<FArrayProperty>(Dep->GetClass(), TEXT("mSchematics"));
+    FObjectPropertyBase* OP = (SP && SP->Inner) ? CastField<FObjectPropertyBase>(SP->Inner) : nullptr;
+    if (!SP || !OP)
+    {
+        return nullptr;
+    }
+    FScriptArrayHelper A(SP, SP->ContainerPtrToValuePtr<void>(Dep));
+    A.Resize(0);
+    for (const TSubclassOf<UFGSchematic>& S : List)
+    {
+        if (!S)
+        {
+            continue;
+        }
+        A.AddValue();
+        OP->SetObjectPropertyValue(A.GetRawPtr(A.Num() - 1), S.Get());
+    }
+    if (FBoolProperty* BP = FindFProperty<FBoolProperty>(
+            Dep->GetClass(), TEXT("mRequireAllSchematicsToBePurchased")))
+    {
+        BP->SetPropertyValue_InContainer(Dep, false);   // ANY-of：该层级任一里程碑已购即放行
+    }
+    return Dep;
+}
+
+void WT_EnsureMilestoneGates()
+{
+    if (GWT_MilestoneGatesDone || GWT_PendingMilestoneGate.Num() == 0)
+    {
+        return;
+    }
+ // 类注册齐了没：T3 一条都扫不到 = 原版里程碑蓝图类还没加载完，下一轮再来。
+    if (WT_MilestonesOfTier(3).Num() == 0)
+    {
+        return;
+    }
+
+    int32 Mounted = 0;
+    TArray<UClass*> Done;
+    for (const TPair<UClass*, int32>& KV : GWT_PendingMilestoneGate)
+    {
+        UClass* Cls = KV.Key;
+        const int32 ReqTier = KV.Value;
+        if (!Cls)
+        {
+            continue;
+        }
+        const TArray<TSubclassOf<UFGSchematic>> Milestones = WT_MilestonesOfTier(ReqTier);
+        if (Milestones.Num() == 0)
+        {
+            continue;      // 该层级仍扫不到 ⇒ 留到下一轮
+        }
+        UObject* CDO = Cls->GetDefaultObject();
+        if (!CDO || !Cast<UWTUpgradeResearchBase>(CDO))
+        {
+            Done.Add(Cls);  // 不是有效研究 CDO ⇒ 丢弃登记，避免无限重试
+            continue;
+        }
+        FArrayProperty* DP = FindFProperty<FArrayProperty>(Cls, TEXT("mSchematicDependencies"));
+        FObjectPropertyBase* OP = (DP && DP->Inner) ? CastField<FObjectPropertyBase>(DP->Inner) : nullptr;
+        if (!DP || !OP)
+        {
+            WT_WARNF(TEXT("[research] mSchematicDependencies unreadable on %s; milestone gate not mounted."),
+                     *Cls->GetName());
+            Done.Add(Cls);
+            continue;
+        }
+        if (UWT_SchematicPurchasedDep* Dep = WT_MakeAnyPurchasedDepRuntime(CDO, Milestones))
+        {
+            FScriptArrayHelper A(DP, DP->ContainerPtrToValuePtr<void>(CDO));
+            A.AddValue();
+            OP->SetObjectPropertyValue(A.GetRawPtr(A.Num() - 1), Dep);
+            Done.Add(Cls);
+            ++Mounted;
+
+ // 文案同步：Apply 期没扫到类，节点说明里就缺「需 HUB Tn」那行 —— 玩家只看到锁着
+ // 却不知道原因。这里补进前置条件注册表，下一轮 WT_RefreshPrereqText 会自然拼出来。
+            FWTDescEntry& E = WT_DescTable().FindOrAdd(Cls);
+            const bool bHas = E.Prereqs.ContainsByPredicate(
+                [](const FWTSchematicPrereq& P) { return P.Label.StartsWith(TEXT("HUB T")); });
+            if (!bHas)
+            {
+                FWTSchematicPrereq Line;
+                Line.Label       = FString::Printf(TEXT("HUB T%d 里程碑（任一）已购买"), ReqTier);
+                Line.bRequireAll = false;
+                for (const TSubclassOf<UFGSchematic>& S : Milestones)
+                {
+                    if (UClass* MC = S.Get())
+                    {
+                        Line.Classes.Add(MC);
+                    }
+                }
+                E.Prereqs.Add(Line);
+            }
+        }
+    }
+    for (UClass* Cls : Done)
+    {
+        GWT_PendingMilestoneGate.Remove(Cls);
+    }
+    if (Mounted > 0)
+    {
+        WT_WARNF(TEXT("[research] mounted %d deferred HUB milestone gate(s) at runtime."), Mounted);
+    }
+    if (GWT_PendingMilestoneGate.Num() == 0)
+    {
+        GWT_MilestoneGatesDone = true;
+    }
 }
 
 // ================================================================================================

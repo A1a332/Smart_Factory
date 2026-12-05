@@ -11,3 +11,7 @@ Content/Paks/
 # 编辑器
 .vs/
 .idea/
+
+# 本地备份（历史 BOM 迁移/旧副本，不进库）
+_bom_backup_moved_*/
+_*_bak*/

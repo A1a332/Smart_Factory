@@ -31,6 +31,9 @@
 #include "Math/RotationMatrix.h"   // 1.0.8AV 圆口朝向（MakeFromX/MakeFromZ）
 #include "Engine/World.h"
 #include "Kismet/GameplayStatics.h"    // ★2026-11-22 铁律：TActorIterator 换 UGameplayStatics::GetAllActorsOfClass（旧 SDK ABI 下枚举不到）
+#include "FGCharacterPlayer.h"         // 12-05 缩容：溢出的云端货物退回玩家背包（AFGCharacterPlayer::GetInventory）
+#include "FGPlayerController.h"        // 缩容受阻提示：GetGameUI()->ShowTextNotification
+#include "UI/FGGameUI.h"               // UFGGameUI::ShowTextNotification(const FText&)
 #include "TimerManager.h"   // 建造特效修复：GetTimerManager().SetTimerForNextTick 重设发光材质
 #include "EngineUtils.h"
 #include "UObject/UnrealType.h"                // 反射读 mStorageInventoryHandler（FindFProperty/CastField）
@@ -83,6 +86,23 @@ static bool WT_SetFloatProperty(UObject* Object, const TCHAR* PropertyName, floa
 
     Prop->SetPropertyValue_InContainer(Object, Value);
     WT_LOGF(TEXT("[upgrade] %s.%s <= %.3f"), *Class->GetName(), PropertyName, Value);
+    return true;
+}
+
+/** Read a float property by name (same reflection rationale as WT_SetFloatProperty). */
+static bool WT_GetFloatProperty(UObject* Object, const TCHAR* PropertyName, float& OutValue)
+{
+    const UClass* Class = Object ? Object->GetClass() : nullptr;
+    if (!Class)
+    {
+        return false;
+    }
+    FFloatProperty* Prop = FindFProperty<FFloatProperty>(Class, PropertyName);
+    if (!Prop)
+    {
+        return false;
+    }
+    OutValue = Prop->GetPropertyValue_InContainer(Object);
     return true;
 }
 
@@ -2420,6 +2440,18 @@ void AWTUpgradePowerStorage::ApplyResearchedCapacity()
     const float Inp = WT_PowerStorageChargeCapMWByPhase(GetWorld());
     WT_SetFloatProperty(this, TEXT("mPowerStoreCapacity"), Cap);
     WT_SetFloatProperty(this, TEXT("mPowerInputCapacity"), Inp);
+
+ // ★2026-12-05：容量回退时的存量保护。mPowerStore 是 SaveGame 独立字段，改容量不会自动跟着降。
+ // 原版指示块数按 mPowerStore / mPowerStoreCapacity 的**比例**算，结果写进 uint8 mIndicatorLevel
+ // 并受 mIndicatorLevelMax 约束：比例 >1 就会算出超上限的块数（越界展示风险），百分比 UI 也会 >100%。
+ // 所以只在**存量超过新容量**时钳住（容量就是只有这么多，多余部分溢出）；扩容时绝不碰存量。
+    float Store = 0.f;
+    if (WT_GetFloatProperty(this, TEXT("mPowerStore"), Store) && Store > Cap + 1.f)
+    {
+        WT_SetFloatProperty(this, TEXT("mPowerStore"), Cap);
+        WT_WARNF(TEXT("[wt-upg-batt] %s stored %.0f MWh > lowered capacity %.0f MWh — clamped."),
+                 *GetName(), Store, Cap);
+    }
  // 诊断：未研究（bResearched=false）与 L>1 都打一条，便于验收研究前=1600 / Lv1=2000。
     if (L > 1 || !bResearched)
     {
@@ -2668,6 +2700,124 @@ AWTUpgradeStorage::AWTUpgradeStorage()
     ApplyStorageGrid();
 }
 
+/**
+ * ★12-05 收回研究配套：容量能升也必须能降。
+ * 旧实现只扩不缩 —— 研究被收回后 mInventorySizeX/Y 变小，但已有库存仍是旧格数，
+ * 超额容量就一直留在建筑上（用户实测：云端容量没收回）。
+ *
+ * 缩容不能静默丢货：溢出格里的货物先塞进**玩家背包**；背包放不下这一格就原样保留，
+ * 容量至少保到那一格（宁可少缩一格，也不吞玩家东西）。返回缩完后的真实格数。
+ * · GetSizeLinear() 读 mInventoryStacks，是唯一可信的格数来源；
+ * · GetStackFromIndex / RemoveAllFromIndex / Resize 在 SDK 里是空桩，运行时链接的是游戏本体实现。
+ */
+/**
+ * 缩容受阻（玩家背包塞不下溢出货物）的站集合。
+ *
+ * 刷新 ticker 每秒尝试一次缩容：背包满时每次都会失败。若每次都弹提示就会刷屏，
+ * 所以按站记录"已经提示过"，只在**首次受阻**提示一次；缩容完整到位后从集合移除，
+ * 下次再受阻（玩家又塞满背包）会重新提示一次。弱指针：站被拆也不会留下活引用。
+ */
+static TSet<TWeakObjectPtr<UFGInventoryComponent>> GWT_ShrinkBlocked;
+
+static void WT_NotifyShrinkBlocked(UWorld* World, int32 KeptSlots)
+{
+    AFGPlayerController* PC = World ? Cast<AFGPlayerController>(World->GetFirstPlayerController()) : nullptr;
+    if (!PC)
+    {
+        return;
+    }
+    if (UFGGameUI* UI = PC->GetGameUI())
+    {
+        UI->ShowTextNotification(FText::FromString(FString::Printf(
+            TEXT("云端站容量下调，但背包已满：%d 格暂未缩容（货物不会被删除）。清出背包空间后会自动完成。"),
+            KeptSlots)));
+    }
+}
+
+static int32 WT_ShrinkStorageTo(UWorld* World, UFGInventoryComponent* Target, int32 Need)
+{
+    if (!Target || Need <= 0)
+    {
+        return 0;
+    }
+ // 客机不缩：AddStack 是 server-only，本地缩只会白试；格数与内容都由主机复制同步下来。
+    if (World && World->GetNetMode() == NM_Client)
+    {
+        return Target->GetSizeLinear();
+    }
+    const int32 Cur = Target->GetSizeLinear();
+    if (Cur <= Need)
+    {
+        GWT_ShrinkBlocked.Remove(Target);      // 已经缩到位（或本就不需要缩）⇒ 解除受阻标记
+        return Cur;
+    }
+
+    UFGInventoryComponent* Bag = nullptr;
+    if (World)
+    {
+        if (APlayerController* PC = UGameplayStatics::GetPlayerController(World, 0))
+        {
+            if (AFGCharacterPlayer* Char = Cast<AFGCharacterPlayer>(PC->GetCharacter()))
+            {
+                Bag = Char->GetInventory();
+            }
+        }
+    }
+
+    int32 NewSize = Need;
+    int32 Moved = 0;
+    for (int32 i = Cur - 1; i >= Need; --i)
+    {
+        FInventoryStack Stack;
+        if (!Target->GetStackFromIndex(i, Stack))
+        {
+            NewSize = FMath::Max(NewSize, i + 1);  // 读不出来 ⇒ 绝不认为它是空格，容量保到这一格
+            continue;
+        }
+        if (!Stack.HasItems())
+        {
+            continue;                              // 真空格：随 Resize 一起消失
+        }
+        const bool bMoved = Bag && (Bag->AddStack(Stack, /*allowPartialAdd=*/false) >= Stack.NumItems);
+        if (bMoved)
+        {
+            Target->RemoveAllFromIndex(i, nullptr);
+            Moved += Stack.NumItems;
+        }
+        else
+        {
+            NewSize = FMath::Max(NewSize, i + 1);  // 这格送不出去 ⇒ 容量至少保到它
+        }
+    }
+    if (NewSize < Cur)
+    {
+        Target->Resize(NewSize);
+    }
+    if (Moved > 0)
+    {
+        WT_WARNF(TEXT("[upgrade] storage '%s' shrunk to %d slot(s); %d item(s) returned to player backpack."),
+                 *Target->GetName(), Target->GetSizeLinear(), Moved);
+    }
+
+ // 背包塞不下 ⇒ 这几格容量只能保留（宁可少缩，绝不吞货）。ticker 每秒重试，
+ // 玩家清出空间后会自动缩到位，所以这里只在**首次受阻**时提示一次，避免刷屏。
+    if (NewSize > Need)
+    {
+        if (!GWT_ShrinkBlocked.Contains(Target))
+        {
+            GWT_ShrinkBlocked.Add(Target);
+            WT_WARNF(TEXT("[upgrade] storage '%s' shrink blocked by full backpack: %d slot(s) kept."),
+                     *Target->GetName(), NewSize - Need);
+            WT_NotifyShrinkBlocked(World, NewSize - Need);
+        }
+    }
+    else
+    {
+        GWT_ShrinkBlocked.Remove(Target);
+    }
+    return Target->GetSizeLinear();
+}
+
 void AWTUpgradeStorage::ApplyResearchedCapacity()
 {
  // 容量 = 本地缓冲格网。ApplyStorageGrid 把 mInventorySizeX/Y 设成当前研究等级对应的尺寸，
@@ -2688,6 +2838,11 @@ void AWTUpgradeStorage::ApplyResearchedCapacity()
             Target->Resize(Need);
             WT_WARNF(TEXT("[upgrade] storage '%s' capacity grown to %dx%d=%d slots (was %d)."),
                      *GetName(), mInventorySizeX, mInventorySizeY, Need, Target->GetSizeLinear());
+        }
+ // ★12-05：研究被收回 ⇒ 等级下降 ⇒ 这一侧也要真缩（旧实现只扩不缩，超额容量收不回来）。
+        else if (Target->GetSizeLinear() > Need)
+        {
+            WT_ShrinkStorageTo(GetWorld(), Target, Need);
         }
     }
 }
@@ -3197,6 +3352,11 @@ void AWTUpgradeCloudDownloader::ApplyResearchedCapacity()
             Target->Resize(Need);
             WT_WARNF(TEXT("[upgrade] downloader '%s' capacity grown to %dx%d=%d slots (was %d)."),
                      *GetName(), mInventorySizeX, mInventorySizeY, Need, Target->GetSizeLinear());
+        }
+ // ★12-05：研究收回后等级下降 ⇒ 下载站缓冲也要缩（同上传站，溢出货物退回玩家背包）。
+        else if (Target->GetSizeLinear() > Need)
+        {
+            WT_ShrinkStorageTo(GetWorld(), Target, Need);
         }
     }
 }

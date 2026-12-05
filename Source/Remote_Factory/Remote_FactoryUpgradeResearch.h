@@ -688,3 +688,10 @@ void WT_RegisterShardGrant(UClass* SchematicClass, int32 Amount);
 // JustCompleted 为本次刚研究完的 schematic（可空）：对它直接发放、跳过 IsSchematicPurchased 判定，
 // 避免本级购买未提交 → 补偿错位到下一级才发的 LV1 漏发问题。
 void WT_GivePendingShardCompensation(UWorld* W, UClass* JustCompleted = nullptr);
+
+// ★12-05 收回配套（用户：研究收回后背包里的强化碎片也必须一并收回）
+// 某研究节点当初发放的碎片量（没登记过 = 0）。收回时按此数额从背包扣回。
+int32 WT_GetShardGrantFor(UClass* SchematicClass);
+// 收回后清掉"已发放"标记：玩家若重新付费研究同一级，应能重新领到这份碎片
+// （欠账侧由 ResearchTree 的"新增节点冲抵"同步抹掉，不会双倍收取）。
+void WT_ResetShardGrantFor(UClass* SchematicClass);

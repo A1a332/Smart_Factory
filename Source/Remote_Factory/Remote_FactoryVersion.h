@@ -6,4 +6,4 @@
 // WirelessPower : the startup banner must never drift from the packaged version).
 // ---------------------------------------------------------------------------------------------
 
-#define REMOTE_FACTORY_VERSION_TEXT TEXT("1.1.1")
+#define REMOTE_FACTORY_VERSION_TEXT TEXT("1.1.2")
