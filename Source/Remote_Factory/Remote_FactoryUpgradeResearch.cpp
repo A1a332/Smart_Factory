@@ -19,6 +19,9 @@
 #include "FGInventoryComponent.h"             // FInventoryStack / AddStack（发碎片到背包）
 #include "FGGamePhaseManager.h"               // 充电上限：按太空电梯阶段档位递进（GetGamePhaseIndexFromGamePhase）
 #include "FGGamePhase.h"                      // UFGGamePhase（GetCurrentGamePhase 返回值）
+#include "Misc/FileHelper.h"                  // 12-06 碎片发放台账落盘：SaveArrayToFile / LoadFileToArray
+#include "Misc/Paths.h"                       // FPaths::GetPath / ProjectSavedDir
+#include "HAL/FileManager.h"                  // MakeDirectory
 
 // ================================================================================================
 // 成本表（ 重构：5 阶段 x 3 轨 x 3 材料 = 39 项，全树不重复）
@@ -137,7 +140,112 @@ static FORCEINLINE int32 WT_ShardGrantAt(int32 Level)
 // 研究系统不会读它来发物品 ⇒ 光把 mGrantUnlock 塞进 mUnlocks 进不了背包。改为登记
 // schematic 类 → 发放量，由 WT_GivePendingShardCompensation 在研究完成时 AddStack 到玩家背包。
 static TMap<UClass*, int32> GWTShardGrantBySchematic;   // 注册表：schematic 类 → 当级发放量
-static TSet<UClass*>        GWTShardGranted;            // 已发放集合（幂等去重）
+static TSet<UClass*>        GWTShardGranted;            // 已发放集合（同会话内幂等去重）
+/* 12-06：已发放集合必须落盘。之前它只在内存里，每次进游戏都是空的 ⇒
+ *   ① JustCompleted 分支发一次、② 兜底循环又把「已购但集合里没有」的节点再发一遍，
+ *   线上实测同一次进游戏连发 4 笔（38/38/38/40），重进又发 40 —— 就是"重复发放的奖励"。
+ *   现在按存档绑定的 Shard_<id>.sfshard 存下来，跨会话也只发一次。 */
+static TSet<UClass*>        GWTShardGrantedDisk;        // 本次会话从盘上读到的（只读参照）
+static FString              GWTShardLedgerSlot;         // 当前台账对应哪个存档槽（换档重读）
+static bool                 GWTShardLedgerDirty = false;
+
+static FString WT_ShardLedgerPath(UWorld* W)
+{
+    return WT_SaveScopedPath(W, TEXT("Shard_"), TEXT(".sfshard"));
+}
+
+static void WT_LoadShardLedger(UWorld* W)
+{
+    const FString Path = WT_ShardLedgerPath(W);
+    if (Path.IsEmpty() || Path == GWTShardLedgerSlot)
+    {
+        return;
+    }
+    GWTShardLedgerSlot = Path;
+    GWTShardGrantedDisk.Empty();
+    TArray<uint8> Buf;
+    if (!FFileHelper::LoadFileToArray(Buf, *Path) || Buf.Num() < 16)
+    {
+        return;
+    }
+    static const uint8 Magic[8] = { 'S', 'F', 'S', 'H', 'R', 'D', '1', 0 };
+    if (FMemory::Memcmp(Buf.GetData(), Magic, 8) != 0)
+    {
+        WT_WARNF(TEXT("[wt-shard] bad magic in %s; ignore ledger."), *Path);
+        return;
+    }
+    int32 Off = 8;
+    int32 Count = 0;
+    FMemory::Memcpy(&Count, Buf.GetData() + Off, sizeof(Count));
+    Off += sizeof(Count);
+    if (Count < 0 || Count > 4096)
+    {
+        return;
+    }
+    for (int32 i = 0; i < Count && Off + 4 <= Buf.Num(); ++i)
+    {
+        int32 Len = 0;
+        FMemory::Memcpy(&Len, Buf.GetData() + Off, sizeof(Len));
+        Off += sizeof(Len);
+        if (Len <= 0 || Off + Len > Buf.Num())
+        {
+            break;
+        }
+        const FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(Buf.GetData() + Off), Len - 1);
+        Off += Len;
+        if (UClass* C = LoadObject<UClass>(nullptr, *FString(Conv.Length(), Conv.Get())))
+        {
+            GWTShardGrantedDisk.Add(C);
+            GWTShardGranted.Add(C);      // 盘上已发过的，本会话也不再发
+        }
+    }
+    WT_WARNF(TEXT("[wt-shard] loaded %d already-granted node(s) from %s (no re-grant this session)."),
+             GWTShardGrantedDisk.Num(), *Path);
+}
+
+static void WT_SaveShardLedger(UWorld* W)
+{
+    if (!GWTShardLedgerDirty)
+    {
+        return;
+    }
+    const FString Path = WT_ShardLedgerPath(W);
+    if (Path.IsEmpty())
+    {
+        return;
+    }
+    TSet<UClass*> All = GWTShardGrantedDisk;
+    for (UClass* C : GWTShardGranted) { if (C) { All.Add(C); } }
+    if (All.Num() == 0)
+    {
+        return;
+    }
+    TArray<uint8> Buf;
+    Buf.Reserve(16 + All.Num() * 96);
+    static const uint8 Magic[8] = { 'S', 'F', 'S', 'H', 'R', 'D', '1', 0 };
+    Buf.Append(Magic, 8);
+    const int32 Count = All.Num();
+    Buf.Append(reinterpret_cast<const uint8*>(&Count), sizeof(Count));
+    for (UClass* C : All)
+    {
+        if (!C) { continue; }
+        const FTCHARToUTF8 U8(*C->GetPathName());
+        const int32 Len = U8.Length() + 1;
+        Buf.Append(reinterpret_cast<const uint8*>(&Len), sizeof(Len));
+        Buf.Append(reinterpret_cast<const uint8*>(U8.Get()), Len - 1);
+        Buf.Add(0);
+    }
+    IFileManager::Get().MakeDirectory(*FPaths::GetPath(Path), true);
+    if (FFileHelper::SaveArrayToFile(Buf, *Path))
+    {
+        GWTShardGrantedDisk = All;
+        GWTShardLedgerDirty = false;
+    }
+    else
+    {
+        WT_WARNF(TEXT("[wt-shard] failed to persist grant ledger %s."), *Path);
+    }
+}
 
 void WT_RegisterShardGrant(UClass* SchematicClass, int32 Amount)
 {
@@ -155,20 +263,24 @@ int32 WT_GetShardGrantFor(UClass* SchematicClass)
 }
 
 // 收回后清标记：重新研究会再发一次，玩家不会"付了材料却拿不到碎片"。
+// 12-06：台账也要一起抹掉（置脏，下一次发放时落盘），否则盘上仍记着"已发"⇒ 重研后不发。
 void WT_ResetShardGrantFor(UClass* SchematicClass)
 {
     if (SchematicClass)
     {
         GWTShardGranted.Remove(SchematicClass);
+        GWTShardGrantedDisk.Remove(SchematicClass);
+        GWTShardLedgerDirty = true;
     }
 }
 
 // 把碎片加进玩家主背包（即说的背包）。AddStack 为 server-only，研究完成在服务器侧触发，安全。
-static void WT_GiveShardsToPlayer(UWorld* W, int32 Amount)
+// 返回值 = 实际进背包的数量（0 表示背包不可用/已满，调用方**不得**记入台账）。
+static int32 WT_GiveShardsToPlayer(UWorld* W, int32 Amount)
 {
     if (!W || Amount <= 0)
     {
-        return;
+        return 0;
     }
     APlayerController* PC = UGameplayStatics::GetPlayerController(W, 0);
     AFGCharacterPlayer* Char = (PC && PC->GetCharacter()) ? Cast<AFGCharacterPlayer>(PC->GetCharacter()) : nullptr;
@@ -176,11 +288,12 @@ static void WT_GiveShardsToPlayer(UWorld* W, int32 Amount)
     if (!Inv)
     {
         WT_WARNF(TEXT("[wt-shard] player backpack unavailable; %d shards NOT granted (retry on next completion)."), Amount);
-        return;
+        return 0;
     }
     FInventoryStack Stack(Amount, TSubclassOf<UFGItemDescriptor>(UWTUpgradePowerShardDescriptor::StaticClass()));
     const int32 Added = Inv->AddStack(Stack, /*allowPartialAdd=*/true);
     WT_WARNF(TEXT("[wt-shard] granted %d enhanced power shards (added %d to backpack)."), Amount, Added);
+    return Added;
 }
 
 // 研究完成时调用：把已购买、尚未发放的碎片轨 schematic 对应碎片发到背包。幂等（GWTShardGranted 去重）。
@@ -199,6 +312,8 @@ void WT_GivePendingShardCompensation(UWorld* W, UClass* JustCompleted)
     {
         return;
     }
+ // 12-06：先把盘上"已发过"的读回内存 —— 否则每个新会话都把已购节点重发一遍（线上实测重复发放）。
+    WT_LoadShardLedger(W);
     auto TryGrant = [&](UClass* Key)
     {
         if (!Key)
@@ -210,15 +325,20 @@ void WT_GivePendingShardCompensation(UWorld* W, UClass* JustCompleted)
         {
             return;
         }
-        WT_GiveShardsToPlayer(W, *pAmt);
+ // 背包不可用/已满 ⇒ 一个字都不发、也不记账，下次完成时再补（不产生"发了但没到手"的白账）。
+        if (WT_GiveShardsToPlayer(W, *pAmt) <= 0)
+        {
+            return;
+        }
         GWTShardGranted.Add(Key);
+        GWTShardLedgerDirty = true;
     };
  // ① 先发刚研究完这一级（绕过 IsSchematicPurchased 时序窗口）。
     if (JustCompleted)
     {
         TryGrant(JustCompleted);
     }
- // ② 再补发所有已购但未发的（跨会话 / 延迟补偿兜底）。
+ // ② 再补发所有已购但未发的（跨会话 / 延迟补偿兜底；已发过的已在 WT_LoadShardLedger 里进集合）。
     for (const TPair<UClass*, int32>& E : GWTShardGrantBySchematic)
     {
         if (GWTShardGranted.Contains(E.Key))
@@ -227,10 +347,10 @@ void WT_GivePendingShardCompensation(UWorld* W, UClass* JustCompleted)
         }
         if (SM->IsSchematicPurchased(E.Key))
         {
-            WT_GiveShardsToPlayer(W, E.Value);
-            GWTShardGranted.Add(E.Key);
+            TryGrant(E.Key);
         }
     }
+    WT_SaveShardLedger(W);      // 有新发放才落盘（脏标记），跨会话只发一次
 }
 
 /**

@@ -1580,6 +1580,27 @@ static FString        GWT_ChargedSlot;
 static TMap<UClass*, TArray<FItemAmount>> GWT_ChargedAmounts;  // 节点 -> 已扣走、应退还的材料（退完即删条目）
 
 // ---------------------------------------------------------------------------
+// 12-06：补偿"落地"与"告知"分离（线上实测踩到的坑）
+//
+// 结算（WT_SettleCharged）挂在 WT_ValidateAndRepairTree 开头，而后者在 WorldModule 的
+// INITIALIZATION 阶段就会被调用一次 —— 那会儿**存档还没读、玩家控制器还没生成**：
+//   ① AFGResearchManager::mCompletedResearch 还是空数组 ⇒ WT_MarkGiftedCompleted 只能返回 0，
+//      7 个"整免"节点没能写进 MAM 完成记录（日志实锤：mCompletedResearch empty (no template)）；
+//   ② GetFirstPlayerController() 为空 ⇒ 提示被静默丢弃。
+// 而结算跑完就把 GWT_ChargedSettled 置 true 并落盘，之后**永不重跑** ⇒ 补偿永久丢失，
+// 玩家重研那 7 个节点还会被全额收费 = 又一次双倍消费。
+//
+// 修法：结算只负责"算账 + 落盘 + 置待办"，真正的"写完成记录 / 发提示"交给一个 1 秒轮询的
+// 小 ticker，等读档完成、HUD 就绪后再做；做完即停表。提示同样先入队，HUD 就绪再弹。
+// ---------------------------------------------------------------------------
+static TArray<FString>            GWT_PendingNotify;          // HUD 未就绪时暂存的提示（去重）
+static FTSTicker::FDelegateHandle GWT_GiftHealHandle;
+static TWeakObjectPtr<UWorld>     GWT_GiftHealWorld;
+static int32                      GWT_GiftHealTries   = 0;
+static bool                       GWT_GiftAnnouncePending = false;   // 补偿结果还没告诉过玩家
+static bool                       GWT_GiftPurchSynced  = false;      // purchased 已按补偿结果同步过一次
+
+// ---------------------------------------------------------------------------
 // 12-05 根治：欠账落盘（关游戏不能赖账）
 //
 // 为什么不用 USaveGame：新增 UCLASS 必须重跑 UHT 生成 gen.cpp，本机 UBT 跑不了 UHT
@@ -1600,6 +1621,11 @@ static void WT_SettleCharged(UWorld* World);                               // �
 static UFGInventoryComponent* WT_GetLocalInventory(UWorld* World);          // 前向
 static int32 WT_AddItems(UFGInventoryComponent* Inv, TSubclassOf<UFGItemDescriptor> ItemClass, int32 Num);  // 前向（退差额）
 static void WT_RefundChargedAmounts(UWorld* World);                         // 前向（部分免单退差额）
+static void WT_StartGiftHeal(UWorld* World);                                // 前向（补偿落地轮询）
+static bool WT_EnsureUpgradeSchematicsPurchased(UWorld* World);             // 前向（purchased 同步）
+static void WT_LoadPaid(UWorld* World);                                     // 前向（永久已付费台账）
+static void WT_SavePaid(UWorld* World);
+static void WT_RunRefundFile(UWorld* World);                                // 前向（一次性退料单）
 
 static FString WT_DebtSessionName(UWorld* World)
 {
@@ -1628,7 +1654,10 @@ static FString WT_DebtSessionName(UWorld* World)
     return Name.IsEmpty() ? FString() : (FString(TEXT("nm_")) + Name);
 }
 
-static FString WT_DebtSlotPath(UWorld* World)
+/* 12-06：把「存档槽 scoped 路径」抽成公共实现，供碎片台账等其它落盘文件复用。
+ * Prefix 例："Debt_" / "Shard_"；Extension 例：".sfdebt" / ".sfshard"。
+ * 返回空串表示当前不可落盘（主菜单 / 客机 / 新档尚未命名）。 */
+FString WT_SaveScopedPath(UWorld* World, const TCHAR* Prefix, const TCHAR* Extension)
 {
     const FString Session = WT_DebtSessionName(World);
     if (Session.IsEmpty())
@@ -1643,7 +1672,12 @@ static FString WT_DebtSlotPath(UWorld* World)
         Safe.ReplaceCharInline(*P, TEXT('_'));
     }
     return FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("SmartFactory"),
-                           FString::Printf(TEXT("Debt_%s.sfdebt"), *Safe));
+                           FString::Printf(TEXT("%s%s%s"), Prefix, *Safe, Extension));
+}
+
+static FString WT_DebtSlotPath(UWorld* World)
+{
+    return WT_SaveScopedPath(World, TEXT("Debt_"), TEXT(".sfdebt"));
 }
 
 static void WT_SaveDebt(UWorld* World)
@@ -1872,6 +1906,7 @@ static void WT_SyncDebtPersistence(UWorld* World)
         GWT_DebtSlotHandled = Session;
         WT_SaveDebt(World);
         WT_LoadCharged(World);      // 免单记录与本档绑定，首次绑定时一并读回
+        WT_LoadPaid(World);         // 永久已付费台账同档绑定
         return;
     }
  // 换档：上一档每次扣减都实时落盘（防御性再存一遍），然后清内存并从新档读回。
@@ -1880,6 +1915,7 @@ static void WT_SyncDebtPersistence(UWorld* World)
     WT_StopDebtTicker();
     WT_LoadDebt(World);
     WT_LoadCharged(World);          // 清空后按新档重新读（内部会先清集合/队列）
+    WT_LoadPaid(World);             // 永久已付费台账同档重新读
 }
 
 static void WT_NotifyPlayerMessage(UWorld* World, const FString& Msg);   // 前向（债务 ticker 先用到）
@@ -2063,17 +2099,53 @@ static void WT_StartDebtTicker(UWorld* World, const TArray<FItemAmount>& Debt)
     WT_SaveDebt(World);    // 一产生欠账立刻落盘（玩家可能马上退出）
 }
 
-static void WT_NotifyPlayerMessage(UWorld* World, const FString& Msg)
+static bool WT_TryShowNotify(UWorld* World, const FString& Msg)
 {
     AFGPlayerController* PC = World ? Cast<AFGPlayerController>(World->GetFirstPlayerController()) : nullptr;
     if (!PC)
     {
+        return false;
+    }
+    UFGGameUI* UI = PC->GetGameUI();
+    if (!UI)
+    {
+        return false;      // 读档中/过场中：HUD 还没建好，等下一轮
+    }
+    UI->ShowTextNotification(FText::FromString(Msg));
+    return true;
+}
+
+/** HUD 就绪前发的提示全部进队列，就绪后按顺序补弹（12-06：结算太早导致提示丢失）。 */
+static void WT_FlushPendingNotify(UWorld* World)
+{
+    for (int32 i = 0; i < GWT_PendingNotify.Num(); )
+    {
+        if (WT_TryShowNotify(World, GWT_PendingNotify[i]))
+        {
+            GWT_PendingNotify.RemoveAt(i);      // 弹成功才出队，失败留到下一轮
+        }
+        else
+        {
+            ++i;
+        }
+    }
+}
+
+static void WT_NotifyPlayerMessage(UWorld* World, const FString& Msg)
+{
+    if (!World)
+    {
         return;
     }
-    if (UFGGameUI* UI = PC->GetGameUI())
+    if (WT_TryShowNotify(World, Msg))
     {
-        UI->ShowTextNotification(FText::FromString(Msg));
+        return;
     }
+    if (!GWT_PendingNotify.Contains(Msg))
+    {
+        GWT_PendingNotify.Add(Msg);
+    }
+    WT_WARNF(TEXT("[wt-gift] HUD not ready; notification queued: %s"), *Msg.Left(48));
 }
 
 // ---------------------------------------------------------------------------
@@ -2327,6 +2399,248 @@ static void WT_LoadCharged(UWorld* World)
              GWT_ChargedNodes.Num(), GWT_ChargedAmounts.Num(), *Path);
 }
 
+// ---------------------------------------------------------------------------
+// 12-06 已付费永久台账（Paid_<id>.sfpaid）
+//
+// 为什么必须落盘：mCompletedResearch 是"已完成、待领取"的列表，玩家在 MAM 里领取奖励
+// 的那一瞬会被游戏重排 ⇒ 某一次读到的 Num() 会短暂为 0。而旧判定是
+// 「purchased 里有 + 研究记录里没有 = 从没付过材料」⇒ 正好撞上这个空窗，把**刚研究完**
+// 的节点当成白送收回，还按整节点成本追扣一遍。
+// 线上实测（2026-12-06）：14:43:36 记录=1 → 14:43:47 读到 0（收回+追扣 1090）→ 14:45:49 又读回 1。
+//
+// 口径：只要某节点被看到"在 purchased 里、同时出现在任一研究记录里"，就认定为永久已付费，
+// 写进台账；此后哪怕研究记录瞬时为空、哪怕领取后记录被消费掉，都绝不再收回。
+// 台账只增不减（研究不可逆），因此不存在"误判成白送"的窗口。
+// 格式：magic "SFPAID1\0"(8B) | int32 Count | Count × { int32 PathLen, UTF8 path+'\0' }
+// ---------------------------------------------------------------------------
+static TSet<UClass*> GWT_PaidNodes;
+static FString      GWT_PaidSlot;
+static bool         GWT_PaidDirty = false;
+
+static FString WT_PaidSlotPath(UWorld* World)
+{
+    const FString DebtPath = WT_DebtSlotPath(World);
+    if (DebtPath.IsEmpty())
+    {
+        return FString();
+    }
+    FString Path = DebtPath;
+    Path.RemoveFromEnd(TEXT(".sfdebt"));
+    return Path + TEXT(".sfpaid");
+}
+
+static void WT_SavePaid(UWorld* World)
+{
+    const FString Path = WT_PaidSlotPath(World);
+    if (Path.IsEmpty() || GWT_PaidNodes.Num() == 0)
+    {
+        return;
+    }
+    int32 Count = 0;
+    for (UClass* C : GWT_PaidNodes) { if (C) { ++Count; } }
+    TArray<uint8> Buf;
+    Buf.Reserve(16 + Count * 64);
+    static const uint8 Magic[8] = { 'S', 'F', 'P', 'A', 'I', 'D', '1', 0 };
+    Buf.Append(Magic, 8);
+    Buf.Append(reinterpret_cast<const uint8*>(&Count), sizeof(Count));
+    for (UClass* C : GWT_PaidNodes)
+    {
+        if (!C) { continue; }
+        const FTCHARToUTF8 U8(*C->GetPathName());
+        const int32 Len = U8.Length() + 1;
+        Buf.Append(reinterpret_cast<const uint8*>(&Len), sizeof(Len));
+        Buf.Append(reinterpret_cast<const uint8*>(U8.Get()), Len - 1);
+        Buf.Add(0);
+    }
+    IFileManager::Get().MakeDirectory(*FPaths::GetPath(Path), true);
+    if (FFileHelper::SaveArrayToFile(Buf, *Path))
+    {
+        GWT_PaidDirty = false;
+    }
+}
+
+static void WT_LoadPaid(UWorld* World)
+{
+    const FString Path = WT_PaidSlotPath(World);
+    if (Path.IsEmpty() || Path == GWT_PaidSlot)
+    {
+        return;
+    }
+    GWT_PaidSlot = Path;
+    GWT_PaidNodes.Empty();
+    TArray<uint8> Buf;
+    if (!FFileHelper::LoadFileToArray(Buf, *Path) || Buf.Num() < 16)
+    {
+        return;
+    }
+    static const uint8 Magic[8] = { 'S', 'F', 'P', 'A', 'I', 'D', '1', 0 };
+    if (FMemory::Memcmp(Buf.GetData(), Magic, 8) != 0)
+    {
+        return;
+    }
+    int32 Off = 8;
+    int32 Count = 0;
+    FMemory::Memcpy(&Count, Buf.GetData() + Off, sizeof(Count));
+    Off += sizeof(Count);
+    if (Count < 0 || Count > 4096)
+    {
+        return;
+    }
+    for (int32 i = 0; i < Count && Off + 4 <= Buf.Num(); ++i)
+    {
+        int32 Len = 0;
+        FMemory::Memcpy(&Len, Buf.GetData() + Off, sizeof(Len));
+        Off += sizeof(Len);
+        if (Len <= 0 || Off + Len > Buf.Num())
+        {
+            break;
+        }
+        const FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(Buf.GetData() + Off), Len - 1);
+        const FString ClassPath(Conv.Length(), Conv.Get());
+        Off += Len;
+        if (UClass* C = LoadObject<UClass>(nullptr, *ClassPath))
+        {
+            if (C->IsChildOf(UFGSchematic::StaticClass()))
+            {
+                GWT_PaidNodes.Add(C);
+            }
+        }
+    }
+    WT_WARNF(TEXT("[wt-paid] loaded %d permanently-paid node(s) from %s."), GWT_PaidNodes.Num(), *Path);
+}
+
+/** 12-06 用户定稿：收回/追缴总闸（恒 false）。
+ *  写成函数而不是 constexpr 常量，是为了让调用点走普通 if（不被 if constexpr 丢弃），
+ *  这样分支里的变量仍算"被引用"，不产生 C4189 一类未引用告警（UE 部分配置把告警当错误）。 */
+static bool WT_RevokeEnabled()
+{
+    return false;
+}
+
+/** 台账登记（返回本次新增条数；有新条目就置脏，由调用方落盘）。 */
+static int32 WT_RecordPaid(UClass* Cls, bool bAlreadyPurchased){
+    if (!Cls || !bAlreadyPurchased || GWT_PaidNodes.Contains(Cls))
+    {
+        return 0;
+    }
+    GWT_PaidNodes.Add(Cls);
+    GWT_PaidDirty = true;
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// 12-06 一次性退料单（Refund_<id>.sfrefund）
+//
+// 用途：修线上误扣 —— 收回判定撞上"领取空窗"，把刚研究完的节点当白送，追扣了整节点成本。
+// 文件在就执行，退完删文件；背包满退一部分时文件保留、下轮继续（不丢账）。
+// 格式：magic "SFREFUND"(8B) | int32 Count | Count × { int32 PathLen, UTF8 itemPath+'\0', int32 Amount }
+// ---------------------------------------------------------------------------
+static void WT_RunRefundFile(UWorld* World)
+{
+    if (!World)
+    {
+        return;
+    }
+    const FString DebtPath = WT_DebtSlotPath(World);
+    if (DebtPath.IsEmpty())
+    {
+        return;
+    }
+    FString Path = DebtPath;
+    Path.RemoveFromEnd(TEXT(".sfdebt"));
+    Path += TEXT(".sfrefund");
+    if (!FPaths::FileExists(Path))
+    {
+        return;
+    }
+    UFGInventoryComponent* Inv = WT_GetLocalInventory(World);
+    if (!Inv)
+    {
+        return;      // 玩家还没进世界：下一轮
+    }
+    TArray<uint8> Buf;
+    if (!FFileHelper::LoadFileToArray(Buf, *Path) || Buf.Num() < 16)
+    {
+        return;
+    }
+    static const uint8 Magic[8] = { 'S', 'F', 'R', 'E', 'F', 'U', 'N', 'D' };
+    if (FMemory::Memcmp(Buf.GetData(), Magic, 8) != 0)
+    {
+        WT_WARNF(TEXT("[wt-refund] bad magic in %s; ignored."), *Path);
+        return;
+    }
+    int32 Off = 8;
+    int32 Count = 0;
+    FMemory::Memcpy(&Count, Buf.GetData() + Off, sizeof(Count));
+    Off += sizeof(Count);
+    if (Count < 0 || Count > 256)
+    {
+        return;
+    }
+    int32 Given = 0;
+    int32 PendingLeft = 0;
+    for (int32 i = 0; i < Count && Off + 4 <= Buf.Num(); ++i)
+    {
+        int32 Len = 0;
+        FMemory::Memcpy(&Len, Buf.GetData() + Off, sizeof(Len));
+        Off += sizeof(Len);
+        if (Len <= 0 || Off + Len > Buf.Num())
+        {
+            break;
+        }
+        const FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(Buf.GetData() + Off), Len - 1);
+        const FString ItemPath(Conv.Length(), Conv.Get());
+        Off += Len;
+        int32 Amount = 0;
+        if (Off + 4 > Buf.Num())
+        {
+            break;
+        }
+        FMemory::Memcpy(&Amount, Buf.GetData() + Off, sizeof(Amount));
+        Off += sizeof(Amount);
+        UClass* IC = LoadObject<UClass>(nullptr, *ItemPath);
+        if (!IC || !IC->IsChildOf(UFGItemDescriptor::StaticClass()) || Amount <= 0)
+        {
+            continue;
+        }
+        const int32 Put = WT_AddItems(Inv, TSubclassOf<UFGItemDescriptor>(IC), Amount);
+        Given += Put;
+        if (Put < Amount)
+        {
+            ++PendingLeft;
+        }
+    }
+    if (PendingLeft == 0)
+    {
+        IFileManager::Get().Delete(*Path, false, true, true);
+        WT_WARNF(TEXT("[wt-refund] one-shot refund applied: %d item(s); file removed."), Given);
+        if (Given > 0)
+        {
+            WT_NotifyPlayerMessage(World, FString::Printf(
+                TEXT("「智能工厂」误扣补偿：%d 个材料已退回背包（上次研究被错误收回时多扣的那一份）。"),
+                Given));
+        }
+    }
+    else
+    {
+        WT_WARNF(TEXT("[wt-refund] backpack full: %d item(s) refunded, %d entr(ies) pending."), Given, PendingLeft);
+    }
+}
+
+/** 退料单是否还挂在盘上（背包满时会被保留 ⇒ 需要继续轮询，不能提前停表）。 */
+static bool WT_RefundFileExists(UWorld* World)
+{
+    const FString DebtPath = WT_DebtSlotPath(World);
+    if (DebtPath.IsEmpty())
+    {
+        return false;
+    }
+    FString Path = DebtPath;
+    Path.RemoveFromEnd(TEXT(".sfdebt"));
+    Path += TEXT(".sfrefund");
+    return FPaths::FileExists(Path);
+}
+
 /** 把买断节点写进 mCompletedResearch（MAM 显示已完成 = 免材料 + 免倒计时）。
  *  模板法：复制数组里已有的真实研究记录（原版科技），只改 Schematic 字段，
  *  避免手工构造 FResearchData 里未知字段（FString 引用计数等）导致崩溃。 */
@@ -2561,20 +2875,13 @@ static void WT_SettleCharged(UWorld* World)
 
     WT_WARNF(TEXT("[wt-gift] done: %d node(s) fully paid off, %d node(s) partially paid (%d item entry(ies)); debt cleared."),
              GWT_ChargedNodes.Num(), PartialNodes, PartialItems);
-    if (PartialNodes > 0)
-    {
-        WT_NotifyPlayerMessage(World, FString::Printf(
-            TEXT("「智能工厂」研究补偿：%d 个节点已用之前扣掉的材料直接补为已完成（免材料、免等待）；"
-                 "另有 %d 个节点只被扣走部分材料，重新研究时只需付剩余材料，已扣的那部分会在研究完成后自动退还。"
-                 "未扣到的部分不再追缴。"),
-            GWT_ChargedNodes.Num(), PartialNodes));
-    }
-    else
-    {
-        WT_NotifyPlayerMessage(World, FString::Printf(
-            TEXT("「智能工厂」研究补偿：%d 个节点已用之前扣掉的材料直接补为已完成（免材料、免等待）；其余节点正常研究。未扣到的部分不再追缴。"),
-            GWT_ChargedNodes.Num()));
-    }
+
+ // 12-06：这里只置待办，不直接发提示 —— 该函数常在读档完成之前就跑（INITIALIZATION），
+ //   PC/HUD 与 mCompletedResearch 都还没就绪，直接发会丢、直接写会空。
+ //   真正的"写完成记录 + 告知玩家"交给 WT_StartGiftHeal 的 1 秒轮询，就绪后再做。
+    GWT_GiftAnnouncePending = true;
+    GWT_GiftPurchSynced     = false;
+    WT_StartGiftHeal(World);
 }
 
 // ---------------------------------------------------------------------------
@@ -2683,6 +2990,132 @@ static void WT_RefundChargedAmounts(UWorld* World)
     {
         WT_WARNF(TEXT("[wt-gift] partial-fee refund blocked by full inventory (%d node(s) pending)."), PendingLeft);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 12-06 补偿落地轮询（1 秒）
+//
+// 为什么必须有它：结算挂在 WorldModule 的 INITIALIZATION 阶段，那时**存档还没读、
+// 玩家控制器还没生成**：
+//   · mCompletedResearch 是空数组 ⇒ 7 个"整免"节点写不进去（日志实锤 mCompletedResearch empty）；
+//   · GetFirstPlayerController() 为空 ⇒ 提示静默丢弃。
+// 而结算标志已置位并落盘 ⇒ 永不重跑 ⇒ 补偿白算，玩家重研那 7 个节点还得全额付费。
+//
+// 本 ticker 只做三件幂等的事，做完即停表（最多 15 分钟防呆）：
+//   ① 等 mCompletedResearch 有模板元素（= 读档完成）后，把整免节点补写进去；
+//   ② 全部到位后同步一次 mPurchasedSchematics，树立刻推进、MAM 直接显示已完成；
+//   ③ 把"补偿结果"与期间积压的提示，在 HUD 就绪后弹给玩家。
+// ---------------------------------------------------------------------------
+static bool WT_ResearchArrayReady(UWorld* World)
+{
+    AFGResearchManager* RM = World ? AFGResearchManager::Get(World) : nullptr;
+    if (!RM)
+    {
+        return false;
+    }
+    FArrayProperty* AP = FindFProperty<FArrayProperty>(RM->GetClass(), TEXT("mCompletedResearch"));
+    if (!AP)
+    {
+        return false;
+    }
+    FScriptArrayHelper A(AP, AP->ContainerPtrToValuePtr<void>(RM));
+    return A.Num() > 0;      // 空 = 读档未完成（也 = 没有可复制的模板元素）
+}
+
+static bool WT_GiftHealTick(float)
+{
+    UWorld* W = GWT_GiftHealWorld.Get();
+    if (!W)
+    {
+        GWT_GiftHealHandle.Reset();
+        return false;
+    }
+    ++GWT_GiftHealTries;
+    if (GWT_GiftHealTries > 900)      // 15 分钟还没就绪：放弃，下次进世界重来
+    {
+        WT_WARNF(TEXT("[wt-gift] heal gave up after %d tries (%d node(s) left unmarked)."),
+                 GWT_GiftHealTries, GWT_ChargedNodes.Num());
+        GWT_GiftHealHandle.Reset();
+        return false;
+    }
+
+    WT_FlushPendingNotify(W);
+    WT_RunRefundFile(W);      // 退料单：背包满就下轮继续
+
+    AFGResearchManager* RM = AFGResearchManager::Get(W);
+    if (!RM || !WT_ResearchArrayReady(W))
+    {
+        return true;      // 读档还没完成：下一轮
+    }
+
+    const int32 Added = WT_MarkGiftedCompleted(W);   // 幂等：已在记录里的不会重复加
+    if (Added > 0)
+    {
+        WT_WARNF(TEXT("[wt-gift] late-marked %d node(s) completed (settle ran before save load)."), Added);
+    }
+
+    for (UClass* C : GWT_ChargedNodes)
+    {
+        if (C && !WT_IsNodeResearched(RM, C))
+        {
+            return true;      // 还有没写进去的：下一轮再试（不提前报"已生效"）
+        }
+    }
+
+    if (!GWT_GiftPurchSynced)
+    {
+        GWT_GiftPurchSynced = true;
+        WT_EnsureUpgradeSchematicsPurchased(W);
+    }
+
+    if (GWT_GiftAnnouncePending)
+    {
+        GWT_GiftAnnouncePending = false;
+        const int32 Partial = GWT_ChargedAmounts.Num();
+        if (Partial > 0)
+        {
+            WT_NotifyPlayerMessage(W, FString::Printf(
+                TEXT("「智能工厂」研究补偿已生效：%d 个节点已用之前扣掉的材料补为已完成（免材料、免等待）；"
+                     "另有 %d 个节点只被扣走部分材料，重新研究时只需付剩余材料，已扣的那部分会在研究完成后自动退回背包。"
+                     "未扣到的部分不再追缴。"),
+                GWT_ChargedNodes.Num(), Partial));
+        }
+        else
+        {
+            WT_NotifyPlayerMessage(W, FString::Printf(
+                TEXT("「智能工厂」研究补偿已生效：%d 个节点已用之前扣掉的材料补为已完成（免材料、免等待）；"
+                     "其余节点正常研究。未扣到的部分不再追缴。"),
+                GWT_ChargedNodes.Num()));
+        }
+    }
+
+    if (GWT_PendingNotify.Num() == 0 && !WT_RefundFileExists(W))
+    {
+        GWT_GiftHealHandle.Reset();      // 都做完了（且退料单已退净），停表
+        return false;
+    }
+    return true;
+}
+
+static void WT_StartGiftHeal(UWorld* World)
+{
+    if (!World)
+    {
+        return;
+    }
+    if (GWT_GiftHealHandle.IsValid() && GWT_GiftHealWorld.Get() == World)
+    {
+        return;      // 已在跑
+    }
+    if (GWT_GiftHealHandle.IsValid())
+    {
+        FTSTicker::GetCoreTicker().RemoveTicker(GWT_GiftHealHandle);   // 换世界：旧表作废
+        GWT_GiftHealHandle.Reset();
+    }
+    GWT_GiftHealWorld  = World;
+    GWT_GiftHealTries  = 0;
+    GWT_GiftHealHandle = FTSTicker::GetCoreTicker().AddTicker(
+        FTickerDelegate::CreateStatic(&WT_GiftHealTick), 1.0f);
 }
 
 static void WT_ClearClawback()
@@ -3002,6 +3435,33 @@ static bool WT_EnsureUpgradeSchematicsPurchased(UWorld* World)
 
     FScriptArrayHelper Arr(PP, PP->ContainerPtrToValuePtr<void>(SM));
 
+ // 12-06 永久记账：purchased 里有、同时出现在研究记录里（含进行中/进行中已存盘）= 玩家真付过钱。
+ //   登记后落盘；此后领取奖励造成的"记录瞬时为空"不会再被判成白送。
+    {
+        int32 NewPaid = 0;
+        for (int32 k = 0; k < Arr.Num(); ++k)
+        {
+            TSubclassOf<UFGSchematic>* C = reinterpret_cast<TSubclassOf<UFGSchematic>*>(Arr.GetRawPtr(k));
+            if (C && *C && WTUpgSet.Contains(C->Get()) && Completed.Contains(C->Get()))
+            {
+                NewPaid += WT_RecordPaid(C->Get(), true);
+            }
+        }
+        for (UClass* C : GWT_ChargedNodes)
+        {
+            NewPaid += WT_RecordPaid(C, true);
+        }
+        if (GWT_PaidDirty)
+        {
+            WT_SavePaid(World);
+        }
+        if (NewPaid > 0)
+        {
+            WT_WARNF(TEXT("[wt-paid] recorded %d node(s) as permanently paid (total %d)."),
+                     NewPaid, GWT_PaidNodes.Num());
+        }
+    }
+
  // ① 清理（12-05 二轮，用户定稿）：
  //   · 白送的（purchased 有、研究记录里没有 = 从没付过材料）→ 全部收回 + 补扣材料；
  //   · 不符合里程碑进度的（等级 > 当前 HUB 层级允许）→ 全部收回（已付费的也收回）；
@@ -3022,6 +3482,13 @@ static bool WT_EnsureUpgradeSchematicsPurchased(UWorld* World)
     int32 Removed = 0;
     int32 RemovedGift = 0;
     int32 RemovedOverTier = 0;
+ // 12-06 用户定稿：**整体关闭「收回 + 追缴」**（仅保留 ② 的补同步）。
+ //   历史污染源是"把 mCompletedResearch 当成已付费凭证"，已在 12-05 永久付费台账里拆掉；
+ //   收回已无必要，只会在「领取奖励把记录瞬时清空」「里程碑刚写入导致超进度误判」时误伤玩家，
+ //   一旦误伤就会：摘掉 purchased → MAM 格子变空(class was nullpeter) + 追扣全额 + 周期性复发。
+ //   关掉后：任何 WTUpg_* 节点一律保留 —— 不收回 purchased、不删研究记录、不补扣、不退碎片。
+    if (WT_RevokeEnabled())
+    {
     for (int32 k = 0; k < Arr.Num(); ++k)
     {
         TSubclassOf<UFGSchematic>* C = reinterpret_cast<TSubclassOf<UFGSchematic>*>(Arr.GetRawPtr(k));
@@ -3033,7 +3500,7 @@ static bool WT_EnsureUpgradeSchematicsPurchased(UWorld* World)
         if (WTUpgSet.Contains(Cls))
         {
  // 12-05 四轮：已用扣款买断的节点视同"已付费"，绝不能再被收回（否则免单名单白算）。
-            const bool  bPaid     = Completed.Contains(Cls) || GWT_ChargedNodes.Contains(Cls);
+            const bool  bPaid     = Completed.Contains(Cls) || GWT_ChargedNodes.Contains(Cls) || GWT_PaidNodes.Contains(Cls);
  // 12-05 五轮：只被追缴了部分材料的节点 —— 收回 purchased 但**绝不补扣**。
  //   它当初已经被扣走了一部分，那部分记在 GWT_ChargedAmounts 里等重研后退还；
  //   这里若按 bPaid=false 走进 RevokedGift 再补扣一遍整节点成本，就是第二次双倍收费，
@@ -3177,6 +3644,7 @@ static bool WT_EnsureUpgradeSchematicsPurchased(UWorld* World)
                  Removed, RemovedGift, RemovedOverTier, AllowedMax,
                  PurgedCompleted, PurgedOngoing, Cost.Num());
     }
+    }   // if (WT_RevokeEnabled())
 
  // ② 补：真正研究完成但还没进 purchased 的（正常游戏每完成一级研究后由 ticker 补一次）。
     TSet<TSubclassOf<UFGSchematic>> Have;
@@ -3212,6 +3680,15 @@ void WT_ValidateAndRepairTree(UWorld* World)
     WT_SyncDebtPersistence(World);
  // 12-05 四轮：用"已扣走的材料"买断节点（免单免时长），未扣部分注销不再追缴。
     WT_SettleCharged(World);
+ // 12-06：已经结算过（GWT_ChargedSettled=true）的存档也要过一遍落地轮询 ——
+ //   上次结算若发生在读档之前，整免节点没写进 mCompletedResearch、提示也没发出去，
+ //   靠这条路径在读档完成后补写 + 补发（幂等，做完即停表）。
+    if (GWT_ChargedNodes.Num() > 0 || WT_RefundFileExists(World))
+    {
+        WT_StartGiftHeal(World);      // 读档后落地：补写完成记录 / 补发提示 / 执行退料单
+    }
+ // 12-06：有一次性退料单就执行（误扣补偿），退完自动删文件。
+    WT_RunRefundFile(World);
 
  // 12-05 五轮：部分免单节点的差额退还（3 秒一轮，背包满就下轮再来；凭证在盘上不丢）。
     {

@@ -685,6 +685,11 @@ float WT_AcceleratorBoostAtLevel(int32 Level, EWTFinalRoute Route = EWTFinalRout
 // 以及研究完成时显式发放到玩家背包（刷新钩子调用，幂等去重）。
 // 替代 MAM 下不生效的 UFGUnlockGiveItem（它只是容器，研究系统不读它发物品）。
 void WT_RegisterShardGrant(UClass* SchematicClass, int32 Amount);
+
+// 12-06：存档槽 scoped 落盘路径（定义在 Remote_FactoryResearchTree.cpp）。
+// 碎片发放台账用 Shard_<id>.sfshard —— 修「GWTShardGranted 只在内存 ⇒ 每个新会话把已购节点
+// 重新发一遍」造成的重复发放。返回空串 = 当前不可落盘（主菜单/客机/新档）。
+FString WT_SaveScopedPath(UWorld* World, const TCHAR* Prefix, const TCHAR* Extension);
 // JustCompleted 为本次刚研究完的 schematic（可空）：对它直接发放、跳过 IsSchematicPurchased 判定，
 // 避免本级购买未提交 → 补偿错位到下一级才发的 LV1 漏发问题。
 void WT_GivePendingShardCompensation(UWorld* W, UClass* JustCompleted = nullptr);
