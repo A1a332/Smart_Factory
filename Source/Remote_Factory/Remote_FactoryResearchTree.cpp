@@ -14,6 +14,10 @@
 #include "UI/FGGameUI.h"         // UFGGameUI::ShowTextNotification(const FText&)
 #include "FGCharacterPlayer.h"   // 12-05 补扣研究成本：取玩家背包
 #include "FGInventoryComponent.h"// UFGInventoryComponent::Remove（SDK 空桩，必须 ProcessEvent）
+#include "Kismet/GameplayStatics.h"          // 12-06 退款级联：GetAllActorsOfClass 枚举集装箱
+#include "Buildables/FGBuildableStorage.h"   // 12-06 退款级联：GetStorageInventory（对应材料的集装箱）
+#include "FGCentralStorageSubsystem.h"       // 12-06 退款级联：云端（位面存储）配额 mStoredItems
+#include "FGItemPickup_Spawnable.h"          // 12-06 退款级联：SpawnInventoryCrate（脚下掉落箱）
 #include "Containers/Ticker.h"   // 12-05：读档瞬间玩家可能未就绪，0.5s 重试补扣
 #include "Engine/Engine.h"       // GEngine / FWorldContext（CDO 上 GetWorld() 为 null，必须绕道）
 #include "UObject/UObjectGlobals.h"
@@ -1599,6 +1603,12 @@ static TWeakObjectPtr<UWorld>     GWT_GiftHealWorld;
 static int32                      GWT_GiftHealTries   = 0;
 static bool                       GWT_GiftAnnouncePending = false;   // 补偿结果还没告诉过玩家
 static bool                       GWT_GiftPurchSynced  = false;      // purchased 已按补偿结果同步过一次
+// ★12-06：补写 mCompletedResearch 必须**一次性**（落盘标记）。
+//   该数组是"已完成、待领取"的队列，玩家在 MAM 里领取后游戏会把它清空；
+//   旧逻辑每轮发现"不在里头"就再补一行 ⇒ 每开一次 MAM 就再弹一次"研究完成"，
+//   还会让 BPW_WorkBench 的 GetUnlocks 对空解锁表报 class was nullpeter。
+static bool                       GWT_GiftMarkedDone  = false;
+static FString                    GWT_GiftMarkedSlot;
 
 // ---------------------------------------------------------------------------
 // 12-05 根治：欠账落盘（关游戏不能赖账）
@@ -1624,8 +1634,12 @@ static void WT_RefundChargedAmounts(UWorld* World);                         // �
 static void WT_StartGiftHeal(UWorld* World);                                // 前向（补偿落地轮询）
 static bool WT_EnsureUpgradeSchematicsPurchased(UWorld* World);             // 前向（purchased 同步）
 static void WT_LoadPaid(UWorld* World);                                     // 前向（永久已付费台账）
+static void WT_LoadGiftMarked(UWorld* World);                               // 前向（补写标记：只补写一次）
 static void WT_SavePaid(UWorld* World);
 static void WT_RunRefundFile(UWorld* World);                                // 前向（一次性退料单）
+static void WT_RunClawFile(UWorld* World);                                  // 前向（一次性回收单）
+static int32 WT_PurgeGiftedCompleted(UWorld* World);                        // 前向（清掉补写的"已完成"条目）
+static bool WT_HasGiftedCompletedLeft(UWorld* World);                       // 前向
 
 static FString WT_DebtSessionName(UWorld* World)
 {
@@ -1907,6 +1921,7 @@ static void WT_SyncDebtPersistence(UWorld* World)
         WT_SaveDebt(World);
         WT_LoadCharged(World);      // 免单记录与本档绑定，首次绑定时一并读回
         WT_LoadPaid(World);         // 永久已付费台账同档绑定
+        WT_LoadGiftMarked(World);   // 补写标记同档绑定（防止重复补写弹提示）
         return;
     }
  // 换档：上一档每次扣减都实时落盘（防御性再存一遍），然后清内存并从新档读回。
@@ -1916,6 +1931,7 @@ static void WT_SyncDebtPersistence(UWorld* World)
     WT_LoadDebt(World);
     WT_LoadCharged(World);          // 清空后按新档重新读（内部会先清集合/队列）
     WT_LoadPaid(World);             // 永久已付费台账同档重新读
+    WT_LoadGiftMarked(World);       // 补写标记同档重新读
 }
 
 static void WT_NotifyPlayerMessage(UWorld* World, const FString& Msg);   // 前向（债务 ticker 先用到）
@@ -2400,6 +2416,54 @@ static void WT_LoadCharged(UWorld* World)
 }
 
 // ---------------------------------------------------------------------------
+// 12-06 补写标记（Gift_<id>.sfmarked）
+//
+// 只为了记一件事：本档已经往 mCompletedResearch 里补写过一次了。
+// mCompletedResearch 不是"已完成"的存档字段，而是"已完成、待领取"的队列 ——
+// 玩家在 MAM 里领取奖励的那一瞬游戏会把它清空。若把它当幂等判据，就会变成：
+//   补写入队 → 游戏弹"研究完成"并领取清空 → 下一轮又"发现没写" → 再补 → 再弹。
+// 实测（2026-12-06 15:16:12 / 15:16:27 / 15:17:08 / 15:17:28）就是这个循环。
+// 正确口径：补写只做一次，落盘标记；MAM 的"已完成"显示由 mPurchasedSchematics 负责
+// （② 补同步里 GWT_ChargedNodes 的节点会被补进 purchased，领取后也不会掉）。
+// ---------------------------------------------------------------------------
+static FString WT_GiftMarkedPath(UWorld* World)
+{
+    return WT_SaveScopedPath(World, TEXT("Gift_"), TEXT(".sfmarked"));
+}
+
+static void WT_SaveGiftMarked(UWorld* World)
+{
+    const FString Path = WT_GiftMarkedPath(World);
+    if (Path.IsEmpty())
+    {
+        return;
+    }
+    TArray<uint8> Buf;
+    static const uint8 Magic[8] = { 'S', 'F', 'M', 'A', 'R', 'K', '1', 0 };
+    Buf.Append(Magic, 8);
+    IFileManager::Get().MakeDirectory(*FPaths::GetPath(Path), true);
+    if (!FFileHelper::SaveArrayToFile(Buf, *Path))
+    {
+        WT_WARNF(TEXT("[wt-gift] failed to persist mark flag to %s"), *Path);
+    }
+}
+
+static void WT_LoadGiftMarked(UWorld* World)
+{
+    const FString Path = WT_GiftMarkedPath(World);
+    if (Path.IsEmpty() || Path == GWT_GiftMarkedSlot)
+    {
+        return;      // 主菜单/客机/同档已处理
+    }
+    GWT_GiftMarkedSlot = Path;
+    GWT_GiftMarkedDone = FPaths::FileExists(Path);
+    if (GWT_GiftMarkedDone)
+    {
+        WT_WARNF(TEXT("[wt-gift] mark already done for this save (%s); will not re-mark."), *Path);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 12-06 已付费永久台账（Paid_<id>.sfpaid）
 //
 // 为什么必须落盘：mCompletedResearch 是"已完成、待领取"的列表，玩家在 MAM 里领取奖励
@@ -2529,6 +2593,353 @@ static int32 WT_RecordPaid(UClass* Cls, bool bAlreadyPurchased){
 }
 
 // ---------------------------------------------------------------------------
+// 12-06 退款落地级联（用户定稿）
+//
+//   ① 玩家背包 → ② 已经在存这种材料的集装箱 → ③ 云端（位面存储）配额
+//   → ④ 连云端配额都满了：在玩家脚下生成一个原版掉落箱（SpawnInventoryCrate）。
+//
+// 为什么必须级联：以前背包满就"留到下一轮"，玩家不清背包就永远拿不到那几个材料；
+// 而退款是一次性补偿，不该让玩家去凑空间。
+// 四级全部走原版容器/原版接口，不经 mod 自有存储，玩家随时能取。
+// ---------------------------------------------------------------------------
+struct FWTCloudAmountParms
+{
+    TSubclassOf<UFGItemDescriptor> ItemClass;
+    int32                          NewAmount;
+};
+
+/** ② 只放进"本来就在存这种材料"的集装箱，避免污染分类存放的箱子。 */
+static int32 WT_AddItemsToMatchingContainers(UWorld* World, TSubclassOf<UFGItemDescriptor> ItemClass, int32 Num)
+{
+    if (!World || !ItemClass || Num <= 0)
+    {
+        return 0;
+    }
+    TArray<AActor*> Found;
+    UGameplayStatics::GetAllActorsOfClass(World, AFGBuildableStorage::StaticClass(), Found);
+    int32 Left = Num;
+    for (AActor* A : Found)
+    {
+        if (Left <= 0)
+        {
+            break;
+        }
+        AFGBuildableStorage* S = Cast<AFGBuildableStorage>(A);
+        UFGInventoryComponent* SInv = S ? S->GetStorageInventory() : nullptr;
+        if (!SInv || !IsValid(SInv))
+        {
+            continue;
+        }
+        if (WT_GetItemCount(SInv, ItemClass) <= 0)
+        {
+            continue;      // 不是"对应材料的集装箱"
+        }
+        Left -= WT_AddItems(SInv, ItemClass, Left);
+    }
+    return Num - Left;
+}
+
+/** ③ 塞进云端（位面存储）：受每类物品的云端配额限制，超出的留给下一级。 */
+static int32 WT_AddItemsToCloud(UWorld* World, TSubclassOf<UFGItemDescriptor> ItemClass, int32 Num)
+{
+    if (!World || !ItemClass || Num <= 0)
+    {
+        return 0;
+    }
+    AFGCentralStorageSubsystem* CS = AFGCentralStorageSubsystem::Get(World);
+    if (!CS || !CS->IsCentralStorageBuilt())
+    {
+        return 0;      // 没建位面存储站 = 没有云端容量
+    }
+    FArrayProperty* AP = FindFProperty<FArrayProperty>(CS->GetClass(), TEXT("mStoredItems"));
+    if (!AP || !AP->Inner)
+    {
+        return 0;
+    }
+    FScriptArrayHelper Arr(AP, AP->ContainerPtrToValuePtr<void>(CS));
+    FItemAmount* Slot = nullptr;
+    int32 Current = 0;
+    for (int32 k = 0; k < Arr.Num(); ++k)
+    {
+        FItemAmount* E = reinterpret_cast<FItemAmount*>(Arr.GetRawPtr(k));
+        if (E && E->ItemClass == ItemClass)
+        {
+            Slot    = E;
+            Current = E->Amount;
+            break;
+        }
+    }
+    const int32 Limit = CS->GetCentralStorageItemLimit(ItemClass);   // 该类物品的云端上限
+    const int32 Add   = FMath::Min(FMath::Max(0, Limit - Current), Num);
+    if (Add <= 0)
+    {
+        return 0;
+    }
+    if (Slot)
+    {
+        Slot->Amount += Add;
+    }
+    else
+    {
+        Arr.AddValue();
+        FItemAmount* Elem = reinterpret_cast<FItemAmount*>(Arr.GetRawPtr(Arr.Num() - 1));
+        if (!Elem)
+        {
+            return 0;
+        }
+        *Elem = FItemAmount(ItemClass, Add);
+    }
+ // 让客户端刷新云端数量显示（NetMulticast Reliable；找不到就跳过，数值本身已写进存档字段）
+    if (UFunction* Fn = CS->FindFunction(TEXT("Client_ItemAmountUpdatedInCentralStorage")))
+    {
+        FWTCloudAmountParms P;
+        P.ItemClass = ItemClass;
+        P.NewAmount = Current + Add;
+        CS->ProcessEvent(Fn, &P);
+    }
+    WT_WARNF(TEXT("[wt-refund] cloud topped up: %s +%d (now %d / limit %d)."),
+             *ItemClass->GetName(), Add, Current + Add, Limit);
+    return Add;
+}
+
+/** ④ 最后一级：脚下生成原版掉落箱（走 SpawnInventoryCrate，箱子类/摆位/装填都由原版做）。 */
+static int32 WT_DropItemsIntoFootCrate(UWorld* World, TSubclassOf<UFGItemDescriptor> ItemClass, int32 Num)
+{
+    if (!World || !ItemClass || Num <= 0)
+    {
+        return 0;
+    }
+    AFGPlayerController* PC = Cast<AFGPlayerController>(World->GetFirstPlayerController());
+    AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+    if (!Char)
+    {
+        return 0;
+    }
+    const FVector Loc = Char->GetActorLocation() - FVector(0.0, 0.0, 80.0);
+    TArray<FInventoryStack> Items;
+    Items.Add(FInventoryStack(Num, ItemClass));
+    TArray<AActor*> Ignore;
+    Ignore.Add(Char);
+    AFGCrate* Crate = nullptr;
+    AFGItemPickup_Spawnable::SpawnInventoryCrate(World, Items, Loc, Ignore, Crate, EFGCrateType::CT_DismantleCrate);
+    UFGInventoryComponent* CInv = Crate ? Crate->GetInventory() : nullptr;
+    if (!CInv)
+    {
+        return 0;      // 生成失败：留给调用方保留待退（绝不静默丢账）
+    }
+    const int32 Put = WT_AddItems(CInv, ItemClass, Num);
+    WT_WARNF(TEXT("[wt-refund] dropped a crate at player's feet for %s +%d."), *ItemClass->GetName(), Put);
+    return Put;
+}
+
+/** 级联入口：返回实际落地的数量（< Num 说明连掉落箱都装不下，调用方保留剩余）。 */
+static int32 WT_GrantItemsCascade(UWorld* World, UFGInventoryComponent* Inv,
+                                  TSubclassOf<UFGItemDescriptor> ItemClass, int32 Num)
+{
+    if (!World || !ItemClass || Num <= 0)
+    {
+        return 0;
+    }
+    int32 Left = Num;
+    if (Inv)
+    {
+        Left -= WT_AddItems(Inv, ItemClass, Left);
+    }
+    if (Left > 0)
+    {
+        Left -= WT_AddItemsToMatchingContainers(World, ItemClass, Left);
+    }
+    if (Left > 0)
+    {
+        Left -= WT_AddItemsToCloud(World, ItemClass, Left);
+    }
+    if (Left > 0)
+    {
+        Left -= WT_DropItemsIntoFootCrate(World, ItemClass, Left);
+    }
+    if (Left > 0)
+    {
+        WT_WARNF(TEXT("[wt-refund] still %d x %s unplaced (backpack+containers+cloud+crate all full)."),
+                 Left, *ItemClass->GetName());
+    }
+    return Num - Left;
+}
+
+// ---------------------------------------------------------------------------
+// 12-06 一次性回收单（Claw_<id>.sfclaw）
+//
+// 用途：把"多发的"物品从玩家身上收回来，只做一次。用户口径（12-06 晚）：
+// 「多余发放的收回，只发对应已研究的实际数量」。
+// 文本格式（人可读、可手改）：
+//     SFCLAW1
+//     /Script/Remote_Factory.WTUpgradePowerShardDescriptor 396
+// 扣减顺序：玩家背包 → 同材料集装箱 → 云端。
+// **绝不碰建筑内部库存**：机器里塞的超频碎片属于已装机（拆它会让建筑掉档甚至崩），
+// 所以收不到的部分直接放过、删单，不追机器里的。
+// 文件在就执行，执行完（无论收够没收够）删文件 —— 一次性，不挂 ticker 反复扣。
+// ---------------------------------------------------------------------------
+static int32 WT_ClawFromBackpack(UFGInventoryComponent* Inv, UClass* Cls, int32 Want)
+{
+    if (!Inv || !Cls || Want <= 0)
+    {
+        return 0;
+    }
+    const TSubclassOf<UFGItemDescriptor> Item(Cls);
+    const int32 Have = Inv->GetNumItems(Item);
+    const int32 Take = FMath::Min(Have, Want);
+    if (Take > 0)
+    {
+        Inv->Remove(Item, Take);
+    }
+    return Take;
+}
+
+static int32 WT_ClawFromContainers(UWorld* World, UClass* Cls, int32 Want)
+{
+    if (!World || !Cls || Want <= 0)
+    {
+        return 0;
+    }
+    const TSubclassOf<UFGItemDescriptor> Item(Cls);
+    TArray<AActor*> Found;
+    UGameplayStatics::GetAllActorsOfClass(World, AFGBuildableStorage::StaticClass(), Found);
+    int32 Left = Want;
+    for (AActor* A : Found)
+    {
+        if (Left <= 0)
+        {
+            break;
+        }
+        AFGBuildableStorage* S = Cast<AFGBuildableStorage>(A);
+        UFGInventoryComponent* SInv = S ? S->GetStorageInventory() : nullptr;
+        if (!SInv || !IsValid(SInv))
+        {
+            continue;
+        }
+        const int32 Have = SInv->GetNumItems(Item);
+        if (Have <= 0)
+        {
+            continue;
+        }
+        const int32 Take = FMath::Min(Have, Left);
+        SInv->Remove(Item, Take);
+        Left -= Take;
+    }
+    return Want - Left;
+}
+
+/** 云端（位面存储）扣减：直接改 mStoredItems 并通知客户端刷新，反向操作 WT_AddItemsToCloud。 */
+static int32 WT_ClawFromCloud(UWorld* World, UClass* Cls, int32 Want)
+{
+    if (!World || !Cls || Want <= 0)
+    {
+        return 0;
+    }
+    AFGCentralStorageSubsystem* CS = AFGCentralStorageSubsystem::Get(World);
+    if (!CS || !CS->IsCentralStorageBuilt())
+    {
+        return 0;
+    }
+    FArrayProperty* AP = FindFProperty<FArrayProperty>(CS->GetClass(), TEXT("mStoredItems"));
+    if (!AP || !AP->Inner)
+    {
+        return 0;
+    }
+    FScriptArrayHelper Arr(AP, AP->ContainerPtrToValuePtr<void>(CS));
+    for (int32 k = 0; k < Arr.Num(); ++k)
+    {
+        FItemAmount* E = reinterpret_cast<FItemAmount*>(Arr.GetRawPtr(k));
+        if (!E || E->ItemClass != Cls || E->Amount <= 0)
+        {
+            continue;
+        }
+        const int32 Take = FMath::Min(E->Amount, Want);
+        E->Amount -= Take;
+        if (UFunction* Fn = CS->FindFunction(TEXT("Client_ItemAmountUpdatedInCentralStorage")))
+        {
+            FWTCloudAmountParms P;
+            P.ItemClass = TSubclassOf<UFGItemDescriptor>(Cls);
+            P.NewAmount = E->Amount;
+            CS->ProcessEvent(Fn, &P);
+        }
+        WT_WARNF(TEXT("[wt-claw] cloud clawed %d x %s (left %d)."), Take, *Cls->GetName(), E->Amount);
+        return Take;
+    }
+    return 0;
+}
+
+static void WT_RunClawFile(UWorld* World)
+{
+    if (!World)
+    {
+        return;
+    }
+    const FString Path = WT_SaveScopedPath(World, TEXT("Claw_"), TEXT(".sfclaw"));
+    if (Path.IsEmpty() || !FPaths::FileExists(Path))
+    {
+        return;
+    }
+    UFGInventoryComponent* Inv = WT_GetLocalInventory(World);
+    if (!Inv)
+    {
+        return;      // 玩家还没进世界：下一轮
+    }
+    FString Text;
+    if (!FFileHelper::LoadFileToString(Text, *Path))
+    {
+        return;
+    }
+    TArray<FString> Lines;
+    Text.ParseIntoArrayLines(Lines, /*bCullEmpty=*/true);
+    if (Lines.Num() < 1 || !Lines[0].StartsWith(TEXT("SFCLAW1")))
+    {
+        WT_WARNF(TEXT("[wt-claw] bad magic in %s; ignored."), *Path);
+        return;
+    }
+    int32 Clawed = 0;
+    for (int32 i = 1; i < Lines.Num(); ++i)
+    {
+        const FString Line = Lines[i].TrimStartAndEnd();
+        if (Line.IsEmpty() || Line.StartsWith(TEXT("#")))
+        {
+            continue;
+        }
+        const int32 Sp = Line.Find(TEXT(" "), ESearchCase::IgnoreCase, ESearchDir::FromEnd);
+        if (Sp == INDEX_NONE)
+        {
+            continue;
+        }
+        const FString ItemPath = Line.Left(Sp).TrimStartAndEnd();
+        const int32 Want = FCString::Atoi(*Line.Mid(Sp + 1));
+        UClass* Cls = LoadObject<UClass>(nullptr, *ItemPath);
+        if (!Cls || !Cls->IsChildOf(UFGItemDescriptor::StaticClass()) || Want <= 0)
+        {
+            WT_WARNF(TEXT("[wt-claw] skip line (bad class or amount): %s"), *Line);
+            continue;
+        }
+        int32 Left = Want;
+        Left -= WT_ClawFromBackpack(Inv, Cls, Left);
+        if (Left > 0)
+        {
+            Left -= WT_ClawFromContainers(World, Cls, Left);
+        }
+        if (Left > 0)
+        {
+            Left -= WT_ClawFromCloud(World, Cls, Left);
+        }
+        Clawed += (Want - Left);
+        WT_WARNF(TEXT("[wt-claw] %s: wanted %d, clawed %d, left %d (machines are never touched)."),
+                 *Cls->GetName(), Want, Want - Left, Left);
+    }
+    // 一次性：无论收够没收够都删单，避免每轮重扣（差的那部分在机器里/已消费，不追）
+    IFileManager::Get().Delete(*Path, /*RequireExists=*/false, /*EvenReadOnly=*/true, /*Quiet=*/true);
+    WT_WARNF(TEXT("[wt-claw] one-shot claw done: %d item(s) removed, file consumed."), Clawed);
+    WT_NotifyPlayerMessage(World, FString::Printf(
+        TEXT("「智能工厂」已收回多发的研究补偿 %d 个（只保留你实际已研究等级应得的数量；建筑里已装机的碎片不动）。"),
+        Clawed));
+}
+
+// ---------------------------------------------------------------------------
 // 12-06 一次性退料单（Refund_<id>.sfrefund）
 //
 // 用途：修线上误扣 —— 收回判定撞上"领取空窗"，把刚研究完的节点当白送，追扣了整节点成本。
@@ -2603,7 +3014,7 @@ static void WT_RunRefundFile(UWorld* World)
         {
             continue;
         }
-        const int32 Put = WT_AddItems(Inv, TSubclassOf<UFGItemDescriptor>(IC), Amount);
+        const int32 Put = WT_GrantItemsCascade(World, Inv, TSubclassOf<UFGItemDescriptor>(IC), Amount);
         Given += Put;
         if (Put < Amount)
         {
@@ -2617,7 +3028,7 @@ static void WT_RunRefundFile(UWorld* World)
         if (Given > 0)
         {
             WT_NotifyPlayerMessage(World, FString::Printf(
-                TEXT("「智能工厂」误扣补偿：%d 个材料已退回背包（上次研究被错误收回时多扣的那一份）。"),
+                TEXT("「智能工厂」误扣补偿：%d 个材料已全部归还（优先塞背包，放不下的进对应材料的集装箱/云端，再放不下会掉在脚下的箱子里）。"),
                 Given));
         }
     }
@@ -2711,6 +3122,89 @@ static int32 WT_MarkGiftedCompleted(UWorld* World)
         WT_WARNF(TEXT("[wt-gift] marked %d node(s) completed in mCompletedResearch."), Added);
     }
     return Added;
+}
+
+// 取 mCompletedResearch 里"我们补写进去的节点"（GWT_ChargedNodes ∩ 队列）。
+static int32 WT_GetGiftedCompletedIndexes(UWorld* World, TArray<int32>& OutIdx)
+{
+    OutIdx.Reset();
+    AFGResearchManager* RM = World ? AFGResearchManager::Get(World) : nullptr;
+    if (!RM || GWT_ChargedNodes.Num() == 0)
+    {
+        return 0;
+    }
+    FArrayProperty* AP = FindFProperty<FArrayProperty>(RM->GetClass(), TEXT("mCompletedResearch"));
+    FStructProperty* SP = (AP && AP->Inner) ? CastField<FStructProperty>(AP->Inner) : nullptr;
+    if (!AP || !SP)
+    {
+        return 0;
+    }
+    FClassProperty* CP = nullptr;
+    if (FStructProperty* DSP = CastField<FStructProperty>(WT_FindStructMember(SP->Struct, TEXT("ResearchData"))))
+    {
+        CP = CastField<FClassProperty>(WT_FindStructMember(DSP->Struct, TEXT("Schematic")));
+    }
+    if (!CP)
+    {
+        CP = CastField<FClassProperty>(WT_FindStructMember(SP->Struct, TEXT("Schematic")));
+    }
+    if (!CP)
+    {
+        return 0;
+    }
+    FScriptArrayHelper A(AP, AP->ContainerPtrToValuePtr<void>(RM));
+    for (int32 k = 0; k < A.Num(); ++k)
+    {
+        void* E = A.GetRawPtr(k);
+        UClass* Cls = Cast<UClass>(CP->GetObjectPropertyValue(CP->ContainerPtrToValuePtr<void>(E)));
+        if (Cls && GWT_ChargedNodes.Contains(Cls))
+        {
+            OutIdx.Add(k);
+        }
+    }
+    return OutIdx.Num();
+}
+
+static bool WT_HasGiftedCompletedLeft(UWorld* World)
+{
+    TArray<int32> Idx;
+    return WT_GetGiftedCompletedIndexes(World, Idx) > 0;
+}
+
+// ★12-06 晚（用户报"每次打开 MAM 都重复弹出：已完成储能单元 Ⅰ · Lv4 分析"）：
+//   mCompletedResearch 是"已完成、待领取"队列 —— 玩家一点确认，游戏就去解析该 schematic 的
+//   解锁表发奖励。我们的节点没有解锁表 ⇒ FGSchematic::GetUnlocks 报 `class was nullpeter`，
+//   领取流程半途而废 ⇒ **条目留在队列里** ⇒ 每开一次 MAM 又弹一次，死循环。
+//   MAM 里"已完成"的显示由 purchased 保证（WT_EnsureUpgradeSchematicsPurchased），
+//   完全不需要这条队列 ⇒ 把我们补写进去的条目就地删掉，玩家自己研究完成的条目一条不动。
+static int32 WT_PurgeGiftedCompleted(UWorld* World)
+{
+    TArray<int32> Idx;
+    if (WT_GetGiftedCompletedIndexes(World, Idx) <= 0)
+    {
+        return 0;
+    }
+    AFGResearchManager* RM = AFGResearchManager::Get(World);
+    FArrayProperty* AP = RM ? FindFProperty<FArrayProperty>(RM->GetClass(), TEXT("mCompletedResearch")) : nullptr;
+    if (!AP)
+    {
+        return 0;
+    }
+    FScriptArrayHelper A(AP, AP->ContainerPtrToValuePtr<void>(RM));
+    int32 Removed = 0;
+    for (int32 i = Idx.Num() - 1; i >= 0; --i)      // 从后往前删，索引不串位
+    {
+        if (Idx[i] >= 0 && Idx[i] < A.Num())
+        {
+            A.RemoveValues(Idx[i], 1);
+            ++Removed;
+        }
+    }
+    if (Removed > 0)
+    {
+        WT_WARNF(TEXT("[wt-gift] purged %d gifted entry(ies) from mCompletedResearch (stop the repeated MAM popup)."), Removed);
+    }
+    return Removed;
 }
 
 /** 用"已实际扣走的材料"按成本从低到高买断节点；跑一次即落盘。 */
@@ -2955,7 +3449,7 @@ static void WT_RefundChargedAmounts(UWorld* World)
                 continue;
             }
             const int32 Before = A.Amount;
-            A.Amount -= WT_AddItems(Inv, A.ItemClass, A.Amount);
+            A.Amount -= WT_GrantItemsCascade(World, Inv, A.ItemClass, A.Amount);
             RefundedItems += Before - A.Amount;
             if (A.Amount > 0)
             {
@@ -2983,7 +3477,7 @@ static void WT_RefundChargedAmounts(UWorld* World)
         WT_WARNF(TEXT("[wt-gift] partial-fee refund: %d node(s) settled, %d item(s) returned, %d node(s) still paging."),
                  RefundedNodes, RefundedItems, PendingLeft);
         WT_NotifyPlayerMessage(World, FString::Printf(
-            TEXT("「智能工厂」研究补偿：已把之前多扣的 %d 个物品退回背包（这些节点你重新研究时只该付剩余材料）。"),
+            TEXT("「智能工厂」研究补偿：已把之前多扣的 %d 个物品全部归还（优先背包，放不下的进对应材料的集装箱/云端，再放不下会掉在脚下的箱子里）。"),
             RefundedItems));
     }
     else if (PendingLeft > 0)
@@ -3041,26 +3535,36 @@ static bool WT_GiftHealTick(float)
 
     WT_FlushPendingNotify(W);
     WT_RunRefundFile(W);      // 退料单：背包满就下轮继续
+    WT_RunClawFile(W);        // 一次性回收单（Claw_*.sfclaw）：收完即删，不反复扣
 
     AFGResearchManager* RM = AFGResearchManager::Get(W);
-    if (!RM || !WT_ResearchArrayReady(W))
+    if (!RM)
     {
-        return true;      // 读档还没完成：下一轮
+        return true;      // 研究管理器还没就绪：下一轮
     }
 
-    const int32 Added = WT_MarkGiftedCompleted(W);   // 幂等：已在记录里的不会重复加
-    if (Added > 0)
+    // ★12-06：补写只做一次（落盘标记 Gift_<id>.sfmarked）。
+    //   mCompletedResearch 是"待领取"队列，游戏领取后会清空；旧逻辑每轮"发现没有就补"
+    //   ⇒ 每开一次 MAM 就再弹一次"研究完成"，且 GetUnlocks 对空解锁表报 nullpeter。
+    //   补过之后就再也不动它：MAM 的"已完成"显示由 purchased（② 补同步）保证。
+    if (!GWT_GiftMarkedDone)
     {
-        WT_WARNF(TEXT("[wt-gift] late-marked %d node(s) completed (settle ran before save load)."), Added);
-    }
-
-    for (UClass* C : GWT_ChargedNodes)
-    {
-        if (C && !WT_IsNodeResearched(RM, C))
+        if (!WT_ResearchArrayReady(W))
         {
-            return true;      // 还有没写进去的：下一轮再试（不提前报"已生效"）
+            return true;      // 读档还没完成（数组空 = 没有模板元素）
         }
+        const int32 Added = WT_MarkGiftedCompleted(W);
+        if (Added > 0)
+        {
+            WT_WARNF(TEXT("[wt-gift] late-marked %d node(s) completed (one-shot; flag persisted)."), Added);
+        }
+        GWT_GiftMarkedDone = true;
+        WT_SaveGiftMarked(W);
     }
+
+    // ★12-06 晚：把补写进去的条目就地清掉（幂等，数组里没有就是 0 次操作）。
+    //   不清的话每开一次 MAM 就弹一次"分析完成 · 请在科技树中选择新节点"，死循环。
+    WT_PurgeGiftedCompleted(W);
 
     if (!GWT_GiftPurchSynced)
     {
@@ -3089,9 +3593,9 @@ static bool WT_GiftHealTick(float)
         }
     }
 
-    if (GWT_PendingNotify.Num() == 0 && !WT_RefundFileExists(W))
+    if (GWT_PendingNotify.Num() == 0 && !WT_RefundFileExists(W) && !WT_HasGiftedCompletedLeft(W))
     {
-        GWT_GiftHealHandle.Reset();      // 都做完了（且退料单已退净），停表
+        GWT_GiftHealHandle.Reset();      // 都做完了（退料单退净、补写条目已清），停表
         return false;
     }
     return true;
